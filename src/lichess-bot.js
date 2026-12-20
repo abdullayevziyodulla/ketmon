@@ -38,8 +38,9 @@ loadDotEnv();
 const TOKEN = process.env.LICHESS_TOKEN;
 const args = process.argv.slice(2);
 const CMD_UPGRADE = args.includes('--upgrade');
-const CMD_MATCHMAKE = args.includes('--matchmake') || args.includes('--bullet');
-const CMD_BULLET = args.includes('--bullet');
+const CMD_BULLET_ZERO = args.includes('--bullet0');
+const CMD_BULLET = args.includes('--bullet') || CMD_BULLET_ZERO;
+const CMD_MATCHMAKE = args.includes('--matchmake') || CMD_BULLET;
 const CHALLENGE_IDX = args.indexOf('--challenge');
 const CHALLENGE_TARGET = CHALLENGE_IDX !== -1 ? args[CHALLENGE_IDX + 1] : null;
 const GAMES_IDX = args.indexOf('--games');
@@ -429,8 +430,12 @@ async function runBot() {
 
         busyThinking = true;
         try {
-          // Cloud Masters Opening Explorer for first 10 full moves (0% CPU, 2.5M+ GM games!)
-          if (moves.length < 20) {
+          const myClockMs = myColor === 'white' ? (state.wtime ?? 60000) : (state.btime ?? 60000);
+          const myIncMs = myColor === 'white' ? (state.winc ?? 0) : (state.binc ?? 0);
+          const lowNoInc = myIncMs === 0 && myClockMs < 10000;
+
+          // Cloud Masters Opening Explorer for first 10 full moves (skip in <10s zero-inc scrambles)
+          if (moves.length < 20 && !lowNoInc) {
             const master = await probeCloudMastersBook(board.toFen(), myColor === 'white');
             if (master && master.uci && board.parseUciMove(master.uci)) {
               const mRes = await apiFetch(`/api/bot/game/${gameId}/move/${master.uci}`, { method: 'POST' });
@@ -443,9 +448,9 @@ async function runBot() {
             }
           }
 
-          // 7-piece Cloud Syzygy Tablebase (0% local CPU, mathematically optimal endgames!)
+          // 7-piece Cloud Syzygy Tablebase (skip in <10s zero-inc scrambles so HTTP latency never flags us)
           const totalPieces = board.pieceCount[0] + board.pieceCount[1];
-          if (totalPieces <= 7 && board.castling === 0) {
+          if (totalPieces <= 7 && board.castling === 0 && !lowNoInc) {
             const tb = await probeSyzygyTablebase(board.toFen());
             if (tb && tb.uci && board.parseUciMove(tb.uci)) {
               const tbRes = await apiFetch(`/api/bot/game/${gameId}/move/${tb.uci}`, { method: 'POST' });
@@ -531,7 +536,11 @@ async function runBot() {
   // Optional auto-matchmaking loop (--matchmake for Blitz, --bullet for Bullet)
   if (CMD_MATCHMAKE) {
     const perfKey = CMD_BULLET ? 'bullet' : 'blitz';
-    const clocks = CMD_BULLET
+    const clocks = CMD_BULLET_ZERO
+      ? [
+          [60, 0], // 1+0 bullet (no increment)
+        ]
+      : CMD_BULLET
       ? [
           [120, 1], // 2+1 bullet
           [60, 1],  // 1+1 bullet
@@ -543,8 +552,13 @@ async function runBot() {
           [180, 1], // 3+1 blitz
           [180, 2], // 3+2 blitz
         ];
+    const modeLabel = CMD_BULLET_ZERO
+      ? 'Bullet 1+0 (no increment)'
+      : CMD_BULLET
+      ? 'Bullet 2+1 / 1+1'
+      : 'Blitz 3+2 / 5+3';
     console.log(
-      `[Matchmake] Auto-matchmaking enabled (${CMD_BULLET ? 'Bullet 2+1 / 1+1' : 'Blitz 3+2 / 5+3'} rated, up to ${MAX_CONCURRENT_GAMES} concurrent games)`
+      `[Matchmake] Auto-matchmaking enabled (${modeLabel} rated, up to ${MAX_CONCURRENT_GAMES} concurrent games)`
     );
     let clockIdx = 0;
 

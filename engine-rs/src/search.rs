@@ -891,11 +891,19 @@ impl Searcher {
         let my_time = if board.side == WHITE { opts.wtime_ms } else { opts.btime_ms };
         let my_inc = if board.side == WHITE { opts.winc_ms } else { opts.binc_ms }.unwrap_or(0);
         if let Some(mt) = my_time {
-            if my_inc == 0 && mt < 8000 {
-                let panic = ((mt as f64) * 0.04).max(15.0) as u64;
-                return (panic, panic * 2);
+            if my_inc == 0 {
+                if mt < 4000 {
+                    let soft = ((mt as f64) * 0.025).clamp(10.0, 55.0) as u64;
+                    let hard = ((soft as f64) * 1.8).min(mt.saturating_sub(80).max(15) as f64) as u64;
+                    return (soft, hard.max(soft));
+                }
+                if mt < 12000 {
+                    let soft = ((mt as f64) * 0.032).clamp(20.0, 220.0) as u64;
+                    let hard = ((soft as f64) * 1.8).min((mt as f64) * 0.12) as u64;
+                    return (soft, hard.max(soft));
+                }
             }
-            let default_mtg = if my_inc == 0 { 45.0 } else { 30.0 };
+            let default_mtg = if my_inc == 0 { 52.0 } else { 30.0 };
             let mtg = opts.movestogo.map(|m| m.max(1) as f64).unwrap_or(default_mtg);
             let move_num = board.fullmove.max(1);
             let phase_factor = if move_num <= 6 {

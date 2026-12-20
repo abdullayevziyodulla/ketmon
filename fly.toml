@@ -4,13 +4,13 @@ primary_region = "fra"
 [env]
   # 256 MB TT fits cleanly inside 512 MB RAM (~325 MB total) for 4x larger hash at $0 extra cost
   KETMON_HASH_MB = "256"
-  # Frankfurt -> Lichess (France) ping is ~12ms, so tighter overhead saves extra search time
-  KETMON_OVERHEAD_MS = "200"
+  # Frankfurt -> Lichess (France) ping is ~12ms, safe tight overhead for 1+0 bullet
+  KETMON_OVERHEAD_MS = "140"
 
 # Background worker only (no [http_service], no public IPv4 needed)
-# Switch to Bullet anytime by changing --matchmake to --bullet
+# Modes: --bullet0 (1+0), --bullet (2+1/1+1), --matchmake (Blitz 3+2/5+3)
 [processes]
-  worker = "node src/lichess-bot.js --matchmake --games 1"
+  worker = "node src/lichess-bot.js --bullet0 --games 1"
 
 [[vm]]
   cpu_kind = "shared"
