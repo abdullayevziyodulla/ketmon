@@ -574,9 +574,12 @@ async function runBot() {
       `[Matchmake] Auto-matchmaking enabled (${modeLabel} rated, up to ${MAX_CONCURRENT_GAMES} concurrent games)`
     );
     let clockIdx = 0;
+    let rateLimitUntil = 0;
+    let consecutive429s = 0;
 
     tryMatchmake = async () => {
       if (activeGames.size >= MAX_CONCURRENT_GAMES || pendingOutgoingChallenge) return;
+      if (Date.now() < rateLimitUntil) return;
       try {
         const bots = await fetchOnlineBots(180);
         const myPerf = account.perfs?.[perfKey];
@@ -620,18 +623,22 @@ async function runBot() {
         const chId = await sendChallenge(pick.username, !CASUAL_MODE, limitSec, incSec);
         if (chId === 'RATE_LIMITED') {
           pendingOutgoingChallenge = false;
-          console.log('[Matchmake] Lichess 429 rate limit — backing off 65s');
-          setTimeout(tryMatchmake, 65000);
+          consecutive429s++;
+          const backoffSec = consecutive429s === 1 ? 70 : consecutive429s === 2 ? 180 : 300;
+          rateLimitUntil = Date.now() + backoffSec * 1000;
+          console.log(`[Matchmake] Lichess 429 rate limit (#${consecutive429s}) — pausing outgoing challenges for ${backoffSec}s`);
+          setTimeout(tryMatchmake, backoffSec * 1000 + 500);
         } else if (!chId) {
           pendingOutgoingChallenge = false;
-          setTimeout(tryMatchmake, 4500);
+          setTimeout(tryMatchmake, 6000);
         } else {
+          consecutive429s = 0;
           // Cancel unanswered challenge after 14s so we move on cleanly
           setTimeout(async () => {
             if (pendingOutgoingChallenge && activeGames.size < MAX_CONCURRENT_GAMES) {
               await cancelChallenge(chId);
               pendingOutgoingChallenge = false;
-              setTimeout(tryMatchmake, 1500);
+              setTimeout(tryMatchmake, 4000);
             }
           }, 14000);
         }
