@@ -1,0 +1,18 @@
+{
+  "name": "ketmon-chess-engine",
+  "version": "1.0.0",
+  "description": "Ketmon — from-scratch JavaScript/Node.js chess engine with 0x88 board, PeSTO tapered evaluation, PVS alpha-beta search, UCI protocol, Lichess bot, and playable Web UI.",
+  "type": "module",
+  "scripts": {
+    "uci": "node src/uci.js",
+    "web": "node src/server.js",
+    "lichess": "node src/lichess-bot.js",
+    "lichess:upgrade": "node src/lichess-bot.js --upgrade",
+    "lichess:matchmake": "node src/lichess-bot.js --matchmake",
+    "perft": "node test/perft.js",
+    "test": "node test/test.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

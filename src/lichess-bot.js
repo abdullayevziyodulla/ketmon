@@ -1,0 +1,601 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
+import { START_FEN } from './constants.js';
+import { Board } from './board.js';
+
+// Run at Below-Normal OS priority so Chrome, Telegram, RingCentral, etc. always stay buttery smooth
+try {
+  os.setPriority(os.constants.priority.PRIORITY_BELOW_NORMAL);
+} catch {
+  // ignore if OS disallows changing priority
+}
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT_DIR = path.resolve(__dirname, '..');
+const API_BASE = 'https://lichess.org';
+
+// Load .env if present (without external deps)
+function loadDotEnv() {
+  const envPath = path.join(ROOT_DIR, '.env');
+  if (!fs.existsSync(envPath)) return;
+  const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq === -1) continue;
+    const key = line.slice(0, eq).trim();
+    const val = line.slice(eq + 1).trim().replace(/^["']|["']$/g, '');
+    if (key && !process.env[key]) process.env[key] = val;
+  }
+}
+
+loadDotEnv();
+
+const TOKEN = process.env.LICHESS_TOKEN;
+const args = process.argv.slice(2);
+const CMD_UPGRADE = args.includes('--upgrade');
+const CMD_MATCHMAKE = args.includes('--matchmake');
+const CHALLENGE_IDX = args.indexOf('--challenge');
+const CHALLENGE_TARGET = CHALLENGE_IDX !== -1 ? args[CHALLENGE_IDX + 1] : null;
+const CASUAL_MODE = args.includes('--casual');
+
+const MOVE_OVERHEAD_MS = 600;
+const MAX_CONCURRENT_GAMES = 1;
+const ALLOWED_SPEEDS = new Set(['bullet', 'blitz', 'rapid', 'classical']);
+
+if (!TOKEN) {
+  console.error('\nMissing LICHESS_TOKEN!');
+  console.error('1. Create a fresh Lichess account (0 games played).');
+  console.error('2. Generate a Personal API Token with `bot:play`, `challenge:read`, `challenge:write` scopes at:');
+  console.error('   https://lichess.org/account/oauth/token/create?scopes[]=bot:play&scopes[]=challenge:read&scopes[]=challenge:write&description=Ketmon');
+  console.error('3. Save it in chess-engine/.env as:  LICHESS_TOKEN=lip_your_token_here');
+  console.error('   (or set $env:LICHESS_TOKEN="lip_..." in PowerShell)\n');
+  process.exit(1);
+}
+
+const AUTH_HEADERS = {
+  Authorization: `Bearer ${TOKEN}`,
+};
+
+async function apiFetch(endpoint, options = {}) {
+  const res = await fetch(`${API_BASE}${endpoint}`, {
+    ...options,
+    headers: {
+      ...AUTH_HEADERS,
+      ...(options.headers || {}),
+    },
+  });
+  return res;
+}
+
+async function probeCloudMastersBook(fen, isWhite) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1100);
+  try {
+    const url = `https://explorer.lichess.ovh/masters?fen=${encodeURIComponent(fen)}&topGames=0&recentGames=0&moves=6`;
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!data || !Array.isArray(data.moves) || data.moves.length === 0) return null;
+
+    // Only play well-tested GM mainlines (>= 25 master games)
+    const eligible = data.moves
+      .map((m) => {
+        const total = (m.white || 0) + (m.draws || 0) + (m.black || 0);
+        const score = isWhite
+          ? ((m.white || 0) + 0.5 * (m.draws || 0)) / Math.max(1, total)
+          : ((m.black || 0) + 0.5 * (m.draws || 0)) / Math.max(1, total);
+        return { uci: m.uci, san: m.san, total, score };
+      })
+      .filter((m) => m.total >= 25)
+      .slice(0, 3);
+
+    if (eligible.length === 0) return null;
+
+    // Weight by popularity * performance squared so strong mainlines are strongly favored
+    let sum = 0;
+    const weights = eligible.map((m) => {
+      const w = m.total * (0.2 + m.score * m.score);
+      sum += w;
+      return w;
+    });
+    let r = Math.random() * sum;
+    for (let i = 0; i < eligible.length; i++) {
+      r -= weights[i];
+      if (r <= 0) return eligible[i];
+    }
+    return eligible[0];
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function probeSyzygyTablebase(fen) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1400);
+  try {
+    const url = `https://tablebase.lichess.ovh/standard?fen=${encodeURIComponent(fen)}`;
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!data || !Array.isArray(data.moves) || data.moves.length === 0) return null;
+    // Lichess tablebase API returns moves sorted from best to worst (optimal WDL + DTZ)
+    const best = data.moves[0];
+    return { uci: best.uci, category: data.category || 'tb', dtm: best.dtm, dtz: best.dtz };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readNdjsonStream(response, onJson, signal) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  try {
+    while (true) {
+      if (signal?.aborted) break;
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let nl;
+      while ((nl = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line) continue; // Ignore Lichess 7-second keep-alive newlines
+        try {
+          await onJson(JSON.parse(line));
+        } catch (err) {
+          console.error('[NDJSON parse/handler error]', err.message);
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+// Persistent dedicated search worker for Lichess games
+function createEngineRunner() {
+  const stopBuffer = new SharedArrayBuffer(4);
+  const stopFlag = new Int32Array(stopBuffer);
+  const worker = new Worker(new URL('./uci-worker.js', import.meta.url), {
+    workerData: { stopBuffer },
+  });
+
+  let pendingResolve = null;
+  let lastInfo = '';
+
+  worker.on('message', (msg) => {
+    if (msg.type !== 'stdout') return;
+    const line = msg.line;
+    if (line.startsWith('info depth ')) {
+      lastInfo = line;
+    } else if (line.startsWith('bestmove ')) {
+      const move = line.split(/\s+/)[1];
+      const r = pendingResolve;
+      pendingResolve = null;
+      if (r) r({ move, info: lastInfo });
+    }
+  });
+
+  return {
+    newGame() {
+      worker.postMessage({ type: 'ucinewgame' });
+    },
+    async findBestMove(fen, moves, options) {
+      Atomics.store(stopFlag, 0, 0);
+      lastInfo = '';
+      worker.postMessage({ type: 'position', fen, moves });
+      return new Promise((resolve) => {
+        pendingResolve = resolve;
+        worker.postMessage({ type: 'go', options });
+      });
+    },
+    stop() {
+      Atomics.store(stopFlag, 0, 1);
+    },
+    terminate() {
+      Atomics.store(stopFlag, 0, 1);
+      return worker.terminate();
+    },
+  };
+}
+
+async function getAccount() {
+  const res = await apiFetch('/api/account');
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`Failed to fetch account (${res.status}): ${txt}`);
+  }
+  return res.json();
+}
+
+function formatRatings(account) {
+  const p = account.perfs || {};
+  const fmt = (k) => (p[k] ? `${k}:${p[k].rating}${p[k].prov ? '?' : ''}(${p[k].games}g)` : `${k}:—`);
+  return [fmt('bullet'), fmt('blitz'), fmt('rapid'), fmt('classical')].join(' | ');
+}
+
+async function upgradeToBot() {
+  const acc = await getAccount();
+  console.log(`Authenticated as: ${acc.username} (title: ${acc.title || 'none'})`);
+  if (acc.title === 'BOT') {
+    console.log('This account is ALREADY a Lichess BOT account! You can run `npm run lichess` now.');
+    return;
+  }
+  console.log('Upgrading account to permanent Lichess BOT account...');
+  const res = await apiFetch('/api/bot/account/upgrade', { method: 'POST' });
+  const body = await res.text();
+  if (!res.ok) {
+    console.error(`Upgrade failed (${res.status}): ${body}`);
+    console.error('Reminder: Lichess only upgrades accounts that have 0 games played.');
+    process.exit(1);
+  }
+  console.log('SUCCESS! Your account is now an official Lichess BOT account.');
+  console.log('Run `npm run lichess` to go online, or `npm run lichess:matchmake` to auto-play other bots.');
+}
+
+async function sendChallenge(username, rated = !CASUAL_MODE, limitSec = 180, incSec = 2) {
+  const body = new URLSearchParams({
+    rated: String(rated),
+    'clock.limit': String(limitSec),
+    'clock.increment': String(incSec),
+    variant: 'standard',
+  });
+  const res = await apiFetch(`/api/challenge/${encodeURIComponent(username)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body,
+  });
+  if (!res.ok) {
+    const txt = await res.text();
+    console.log(`[Matchmake] Challenge to ${username} declined/failed (${res.status}): ${txt.slice(0, 140)}`);
+    return null;
+  }
+  const data = await res.json().catch(() => ({}));
+  const challengeId = data.challenge?.id || data.id || null;
+  console.log(`[Matchmake] Challenged ${username} (${limitSec / 60}+${incSec} ${rated ? 'rated' : 'casual'})`);
+  return challengeId || 'ok';
+}
+
+async function cancelChallenge(challengeId) {
+  if (!challengeId || challengeId === 'ok') return;
+  try {
+    await apiFetch(`/api/challenge/${challengeId}/cancel`, { method: 'POST' });
+  } catch {
+    // ignore if already accepted/declined
+  }
+}
+
+async function fetchOnlineBots(limit = 150) {
+  const res = await apiFetch(`/api/bot/online?nb=${limit}`);
+  if (!res.ok) return [];
+  const bots = [];
+  await readNdjsonStream(res, (bot) => bots.push(bot));
+  return bots;
+}
+
+async function fetchBusyBotIds(ids) {
+  const busy = new Set();
+  if (!ids.length) return busy;
+  // Batch in chunks of 100 per Lichess API limit
+  for (let i = 0; i < ids.length; i += 100) {
+    const chunk = ids.slice(i, i + 100);
+    const res = await apiFetch(`/api/users/status?ids=${encodeURIComponent(chunk.join(','))}`);
+    if (!res.ok) continue;
+    const list = await res.json().catch(() => []);
+    for (const u of list) {
+      if (u.playing) busy.add(u.id.toLowerCase());
+    }
+  }
+  return busy;
+}
+
+async function runBot() {
+  let account = await getAccount();
+  const myId = account.id.toLowerCase();
+
+  console.log(`\n=== Ketmon Lichess BOT ===`);
+  console.log(`Account : ${account.username} (${account.title || 'NOT A BOT'})`);
+  console.log(`Ratings : ${formatRatings(account)}`);
+
+  if (account.title !== 'BOT') {
+    console.error('\nThis account is not upgraded to a BOT account yet!');
+    console.error('Run `npm run lichess:upgrade` first (account must have 0 games played).\n');
+    process.exit(1);
+  }
+
+  const engine = createEngineRunner();
+  const activeGames = new Set();
+  const recentlyChallenged = new Map(); // botId -> timestamp
+  const permanentSkip = new Set(); // bots that declined with nobot / casual
+  let pendingOutgoingChallenge = false;
+
+  async function playGame(gameId) {
+    if (activeGames.has(gameId)) return;
+    activeGames.add(gameId);
+    pendingOutgoingChallenge = false;
+    engine.newGame();
+
+    console.log(`\n[Game ${gameId}] Joined -> https://lichess.org/${gameId}`);
+    const ac = new AbortController();
+
+    try {
+      const res = await apiFetch(`/api/bot/game/stream/${gameId}`, { signal: ac.signal });
+      if (!res.ok) {
+        console.error(`[Game ${gameId}] Stream failed (${res.status})`);
+        return;
+      }
+
+      let myColor = null; // 'white' | 'black'
+      let initialFen = START_FEN;
+      let busyThinking = false;
+
+      const handlePosition = async (state) => {
+        if (!state || state.status !== 'started') {
+          if (state && state.status && state.status !== 'created') {
+            console.log(`[Game ${gameId}] Finished — status: ${state.status}${state.winner ? ` (winner: ${state.winner})` : ''}`);
+          }
+          return;
+        }
+        if (busyThinking || !myColor) return;
+
+        const moves = state.moves ? state.moves.trim().split(/\s+/).filter(Boolean) : [];
+        const board = new Board(initialFen);
+        for (const uci of moves) {
+          const m = board.parseUciMove(uci);
+          if (m) board.makeMove(m);
+        }
+
+        const turnColor = board.side === 0 ? 'white' : 'black';
+        if (turnColor !== myColor) return;
+
+        busyThinking = true;
+        try {
+          // Cloud Masters Opening Explorer for first 10 full moves (0% CPU, 2.5M+ GM games!)
+          if (moves.length < 20) {
+            const master = await probeCloudMastersBook(board.toFen(), myColor === 'white');
+            if (master && master.uci && board.parseUciMove(master.uci)) {
+              const mRes = await apiFetch(`/api/bot/game/${gameId}/move/${master.uci}`, { method: 'POST' });
+              if (mRes.ok) {
+                console.log(
+                  `[Game ${gameId}] Played ${master.uci} | MASTER-BOOK (${master.san}, ${master.total} GM games)`
+                );
+                return;
+              }
+            }
+          }
+
+          // 7-piece Cloud Syzygy Tablebase (0% local CPU, mathematically optimal endgames!)
+          const totalPieces = board.pieceCount[0] + board.pieceCount[1];
+          if (totalPieces <= 7 && board.castling === 0) {
+            const tb = await probeSyzygyTablebase(board.toFen());
+            if (tb && tb.uci && board.parseUciMove(tb.uci)) {
+              const tbRes = await apiFetch(`/api/bot/game/${gameId}/move/${tb.uci}`, { method: 'POST' });
+              if (tbRes.ok) {
+                console.log(`[Game ${gameId}] Played ${tb.uci} | SYZYGY (${tb.category}, dtz=${tb.dtz ?? '?'})`);
+                return;
+              }
+            }
+          }
+
+          const wtime = Math.max(50, (state.wtime || 60000) - MOVE_OVERHEAD_MS);
+          const btime = Math.max(50, (state.btime || 60000) - MOVE_OVERHEAD_MS);
+          const winc = state.winc || 0;
+          const binc = state.binc || 0;
+
+          const { move, info } = await engine.findBestMove(initialFen, moves, { wtime, btime, winc, binc });
+          if (!move || move === '0000') return;
+
+          const moveRes = await apiFetch(`/api/bot/game/${gameId}/move/${move}`, { method: 'POST' });
+          if (moveRes.ok) {
+            const depthMatch = info.match(/depth (\d+)/);
+            const scoreMatch = info.match(/score (cp -?\d+|mate -?\d+)/);
+            const npsMatch = info.match(/nps (\d+)/);
+            const depthLabel = depthMatch && depthMatch[1] === '0' ? 'BOOK' : `d${depthMatch ? depthMatch[1] : '?'}`;
+            console.log(
+              `[Game ${gameId}] Played ${move} | ${depthLabel} | ${scoreMatch ? scoreMatch[1] : ''} | ${npsMatch ? Math.round(Number(npsMatch[1]) / 1000) + 'k nps' : ''}`
+            );
+          } else {
+            const errTxt = await moveRes.text();
+            console.error(`[Game ${gameId}] Move ${move} rejected (${moveRes.status}): ${errTxt}`);
+          }
+        } finally {
+          busyThinking = false;
+        }
+      };
+
+      await readNdjsonStream(
+        res,
+        async (ev) => {
+          if (ev.type === 'gameFull') {
+            const whiteId = ev.white?.id?.toLowerCase();
+            myColor = whiteId === myId ? 'white' : 'black';
+            initialFen = ev.initialFen && ev.initialFen !== 'startpos' ? ev.initialFen : START_FEN;
+            const opp = myColor === 'white' ? ev.black : ev.white;
+            console.log(
+              `[Game ${gameId}] Playing ${myColor.toUpperCase()} vs ${opp?.name || 'Anonymous'} (${opp?.rating || '?'}) | ${ev.speed || ''} ${ev.rated ? 'rated' : 'casual'}`
+            );
+            await handlePosition(ev.state);
+          } else if (ev.type === 'gameState') {
+            await handlePosition(ev);
+          }
+        },
+        ac.signal
+      );
+    } catch (err) {
+      if (!ac.signal.aborted) {
+        console.error(`[Game ${gameId}] Error:`, err.message);
+      }
+    } finally {
+      activeGames.delete(gameId);
+      try {
+        account = await getAccount();
+        console.log(`[Ratings Updated] ${formatRatings(account)}`);
+      } catch {
+        // ignore transient refresh failure
+      }
+    }
+  }
+
+  // Optional immediate direct challenge (--challenge <username>)
+  if (CHALLENGE_TARGET) {
+    pendingOutgoingChallenge = true;
+    await sendChallenge(CHALLENGE_TARGET, !CASUAL_MODE, 180, 2);
+  }
+
+  let tryMatchmake = null;
+
+  // Optional auto-matchmaking loop (--matchmake)
+  if (CMD_MATCHMAKE) {
+    console.log('[Matchmake] Auto-matchmaking enabled (Blitz rated vs idle online bots)');
+    const blitzClocks = [
+      [180, 2], // 3+2
+      [300, 3], // 5+3
+      [180, 1], // 3+1
+      [180, 2], // 3+2
+    ];
+    let clockIdx = 0;
+
+    tryMatchmake = async () => {
+      if (activeGames.size >= MAX_CONCURRENT_GAMES || pendingOutgoingChallenge) return;
+      try {
+        const bots = await fetchOnlineBots(180);
+        const blitzPerf = account.perfs?.blitz;
+        const rawRating = blitzPerf?.rating || 2000;
+        const now = Date.now();
+
+        // Match within ±450 of our current displayed Lichess rating (so target bots' max_rating_diff accepts us!)
+        // Once provisional 3001? drops after a game vs a 2600+ bot, this naturally tracks Ketmon's true Elo.
+        const minTarget = rawRating - 450;
+        const maxTarget = rawRating + 450;
+
+        const eligible = bots.filter((b) => {
+          const id = b.id?.toLowerCase();
+          if (!id || id === myId || permanentSkip.has(id)) return false;
+          const last = recentlyChallenged.get(id) || 0;
+          if (now - last < 8 * 60 * 1000) return false;
+          const r = b.perfs?.blitz?.rating;
+          return r && r >= minTarget && r <= maxTarget;
+        });
+
+        const fallback = bots.filter((b) => {
+          const id = b.id?.toLowerCase();
+          if (!id || id === myId || permanentSkip.has(id)) return false;
+          return now - (recentlyChallenged.get(id) || 0) >= 8 * 60 * 1000;
+        });
+
+        const initialPool = eligible.length > 0 ? eligible : fallback;
+        if (initialPool.length === 0) return;
+
+        // Filter out bots already playing a game
+        const busyIds = await fetchBusyBotIds(initialPool.map((b) => b.id));
+        const idlePool = initialPool.filter((b) => !busyIds.has(b.id.toLowerCase()));
+        const pool = idlePool.length > 0 ? idlePool : initialPool;
+
+        const pick = pool[Math.floor(Math.random() * pool.length)];
+        const [limitSec, incSec] = blitzClocks[clockIdx++ % blitzClocks.length];
+        recentlyChallenged.set(pick.id.toLowerCase(), now);
+        pendingOutgoingChallenge = true;
+
+        const pickRating = pick.perfs?.blitz?.rating || '?';
+        console.log(`[Matchmake] Trying ${pick.username} (${pickRating} blitz) — ${limitSec / 60}+${incSec} rated`);
+        const chId = await sendChallenge(pick.username, !CASUAL_MODE, limitSec, incSec);
+        if (!chId) {
+          pendingOutgoingChallenge = false;
+          setTimeout(tryMatchmake, 2500);
+        } else {
+          // Cancel unanswered challenge after 14s so we move on cleanly
+          setTimeout(async () => {
+            if (pendingOutgoingChallenge && activeGames.size === 0) {
+              await cancelChallenge(chId);
+              pendingOutgoingChallenge = false;
+              setTimeout(tryMatchmake, 1500);
+            }
+          }, 14000);
+        }
+      } catch (err) {
+        console.error('[Matchmake] Error:', err.message);
+      }
+    };
+    setTimeout(tryMatchmake, 1500);
+    setInterval(tryMatchmake, 20000);
+  }
+
+  // Main Lichess event stream loop (with automatic reconnect)
+  console.log('\nListening for Lichess challenges & games... (Press Ctrl+C to stop)');
+  while (true) {
+    try {
+      const res = await apiFetch('/api/stream/event');
+      if (!res.ok) {
+        throw new Error(`Event stream HTTP ${res.status}`);
+      }
+      await readNdjsonStream(res, async (ev) => {
+        if (ev.type === 'challenge') {
+          const c = ev.challenge;
+          if (c.challenger?.id?.toLowerCase() === myId) return; // Ignore our own outgoing challenge echo
+
+          let declineReason = null;
+          if (c.variant?.key !== 'standard') declineReason = 'standard';
+          else if (!ALLOWED_SPEEDS.has(c.speed)) declineReason = 'timeControl';
+          else if (activeGames.size >= MAX_CONCURRENT_GAMES) declineReason = 'later';
+
+          if (declineReason) {
+            console.log(`[Challenge] Declining ${c.challenger?.name} (${c.variant?.key}/${c.speed}) -> ${declineReason}`);
+            await apiFetch(`/api/challenge/${c.id}/decline`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+              body: new URLSearchParams({ reason: declineReason }),
+            });
+          } else {
+            console.log(`[Challenge] Accepting ${c.challenger?.name} (${c.speed}, ${c.rated ? 'rated' : 'casual'})`);
+            await apiFetch(`/api/challenge/${c.id}/accept`, { method: 'POST' });
+          }
+        } else if (ev.type === 'challengeDeclined' || ev.type === 'challengeCanceled') {
+          const c = ev.challenge;
+          if (ev.type === 'challengeDeclined') {
+            const reason = c?.declineReasonKey || c?.declineReason || 'no reason';
+            const targetId = c?.destUser?.id?.toLowerCase();
+            if (targetId && (reason === 'nobot' || reason === 'casual' || reason === 'onlybot')) {
+              permanentSkip.add(targetId);
+            }
+            console.log(
+              `[Matchmake] ${c?.destUser?.name || 'Opponent'} declined (${reason})`
+            );
+          }
+          pendingOutgoingChallenge = false;
+          if (tryMatchmake && activeGames.size === 0 && ev.type === 'challengeDeclined') {
+            setTimeout(tryMatchmake, 2500);
+          }
+        } else if (ev.type === 'gameStart') {
+          const gameId = ev.game?.gameId || ev.game?.id;
+          if (gameId) playGame(gameId);
+        }
+      });
+    } catch (err) {
+      console.error('[Event Stream] Disconnected:', err.message, '— reconnecting in 5s...');
+    }
+    await new Promise((r) => setTimeout(r, 5000));
+  }
+}
+
+if (CMD_UPGRADE) {
+  upgradeToBot().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+} else {
+  runBot().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
