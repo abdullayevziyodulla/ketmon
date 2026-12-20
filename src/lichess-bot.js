@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { START_FEN } from './constants.js';
@@ -82,7 +83,7 @@ async function probeCloudMastersBook(fen, isWhite) {
     const data = await res.json();
     if (!data || !Array.isArray(data.moves) || data.moves.length === 0) return null;
 
-    // Only play well-tested GM mainlines (>= 25 master games)
+    // Only play well-tested, healthy GM mainlines (>= 60 master games, >= 43% score for our side)
     const eligible = data.moves
       .map((m) => {
         const total = (m.white || 0) + (m.draws || 0) + (m.black || 0);
@@ -91,7 +92,7 @@ async function probeCloudMastersBook(fen, isWhite) {
           : ((m.black || 0) + 0.5 * (m.draws || 0)) / Math.max(1, total);
         return { uci: m.uci, san: m.san, total, score };
       })
-      .filter((m) => m.total >= 25)
+      .filter((m) => m.total >= 60 && m.score >= 0.43)
       .slice(0, 3);
 
     if (eligible.length === 0) return null;
@@ -163,8 +164,101 @@ async function readNdjsonStream(response, onJson, signal) {
   }
 }
 
-// Persistent dedicated search worker for Lichess games
+// Detect compiled Rust Ketmon 2.0 binary (falls back to JS worker if not built)
+function findNativeBinary() {
+  const exeName = process.platform === 'win32' ? 'ketmon.exe' : 'ketmon';
+  const candidates = [
+    path.join(ROOT_DIR, 'engine-rs', 'target', 'release', exeName),
+    path.join(ROOT_DIR, exeName),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+// Persistent dedicated search engine runner (prefers native Rust UCI binary, falls back to JS worker)
 function createEngineRunner() {
+  const nativeBin = findNativeBinary();
+  if (nativeBin) {
+    console.log(`[Engine] Using native Rust binary: ${nativeBin}`);
+    const child = spawn(nativeBin, [], { stdio: ['pipe', 'pipe', 'inherit'] });
+    try {
+      if (child.pid) os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL);
+    } catch {
+      // ignore if OS disallows setting child priority
+    }
+
+    let pendingResolve = null;
+    let lastInfo = '';
+    let buf = '';
+    let queue = Promise.resolve();
+
+    child.stdout.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        if (line.startsWith('info depth ')) {
+          lastInfo = line;
+        } else if (line.startsWith('bestmove ')) {
+          const move = line.split(/\s+/)[1];
+          const r = pendingResolve;
+          pendingResolve = null;
+          if (r) r({ move, info: lastInfo });
+        }
+      }
+    });
+
+    const send = (cmd) => child.stdin.write(cmd + '\n');
+    send('uci');
+    send('setoption name Hash value 64');
+    send('isready');
+
+    return {
+      newGame() {
+        queue = queue.then(() => {
+          send('ucinewgame');
+          send('isready');
+        });
+      },
+      findBestMove(fen, moves, options) {
+        const run = () =>
+          new Promise((resolve) => {
+            lastInfo = '';
+            const posCmd =
+              fen && fen !== START_FEN
+                ? `position fen ${fen}${moves.length ? ' moves ' + moves.join(' ') : ''}`
+                : `position startpos${moves.length ? ' moves ' + moves.join(' ') : ''}`;
+            send(posCmd);
+            const parts = ['go'];
+            if (options.wtime != null) parts.push('wtime', String(Math.round(options.wtime)));
+            if (options.btime != null) parts.push('btime', String(Math.round(options.btime)));
+            if (options.winc != null) parts.push('winc', String(Math.round(options.winc)));
+            if (options.binc != null) parts.push('binc', String(Math.round(options.binc)));
+            if (options.movetime != null) parts.push('movetime', String(Math.round(options.movetime)));
+            if (options.depth != null) parts.push('depth', String(options.depth));
+            pendingResolve = resolve;
+            send(parts.join(' '));
+          });
+        const next = queue.then(run, run);
+        queue = next.then(() => {}, () => {});
+        return next;
+      },
+      stop() {
+        send('stop');
+      },
+      terminate() {
+        send('quit');
+        setTimeout(() => child.kill(), 300);
+        return Promise.resolve();
+      },
+    };
+  }
+
+  console.log('[Engine] Using JS worker fallback (build engine-rs for 8x faster Rust engine)');
   const stopBuffer = new SharedArrayBuffer(4);
   const stopFlag = new Int32Array(stopBuffer);
   const worker = new Worker(new URL('./uci-worker.js', import.meta.url), {

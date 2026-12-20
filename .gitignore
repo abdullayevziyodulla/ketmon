@@ -1,4 +1,5 @@
 .env
 node_modules/
+engine-rs/target/
 *.log
 .DS_Store

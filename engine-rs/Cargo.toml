@@ -1,0 +1,12 @@
+[package]
+name = "ketmon"
+version = "2.0.0"
+edition = "2021"
+description = "Ketmon — high-speed 64-bit bitboard chess engine written from scratch in Rust"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
