@@ -1,5 +1,5 @@
 app = "ketmon-lichess-bot"
-primary_region = "cdg"
+primary_region = "fra"
 
 # Background worker only (no [http_service], no public IPv4 needed)
 # Switch to Bullet anytime by changing --matchmake to --bullet
