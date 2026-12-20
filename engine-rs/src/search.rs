@@ -321,7 +321,7 @@ impl Searcher {
 
     fn quiesce(&mut self, board: &mut Board, mut alpha: i32, beta: i32, ply: usize) -> i32 {
         self.nodes += 1;
-        if (self.nodes & 2047) == 0 && self.check_time() {
+        if (self.nodes & 1023) == 0 && self.check_time() {
             return 0;
         }
         if ply > self.seldepth {
@@ -455,7 +455,7 @@ impl Searcher {
         if self.stopped {
             return 0;
         }
-        if (self.nodes & 2047) == 0 && self.check_time() {
+        if (self.nodes & 1023) == 0 && self.check_time() {
             return 0;
         }
 
@@ -892,14 +892,20 @@ impl Searcher {
         let my_inc = if board.side == WHITE { opts.winc_ms } else { opts.binc_ms }.unwrap_or(0);
         if let Some(mt) = my_time {
             if my_inc == 0 {
-                if mt < 4000 {
-                    let soft = ((mt as f64) * 0.025).clamp(10.0, 55.0) as u64;
-                    let hard = ((soft as f64) * 1.8).min(mt.saturating_sub(80).max(15) as f64) as u64;
+                if mt < 2000 {
+                    let soft = ((mt as f64) * 0.018).clamp(8.0, 22.0) as u64;
+                    let hard = ((soft as f64) * 1.6).min(mt.saturating_sub(40).max(12) as f64) as u64;
                     return (soft, hard.max(soft));
                 }
-                if mt < 12000 {
-                    let soft = ((mt as f64) * 0.032).clamp(20.0, 220.0) as u64;
-                    let hard = ((soft as f64) * 1.8).min((mt as f64) * 0.12) as u64;
+                if mt < 5000 {
+                    let soft = ((mt as f64) * 0.022).clamp(15.0, 65.0) as u64;
+                    let hard = ((soft as f64) * 1.6).min(mt.saturating_sub(60).max(20) as f64) as u64;
+                    return (soft, hard.max(soft));
+                }
+                if mt < 16000 {
+                    // UltraBullet (15+0) & low-clock Bullet: crisp 40..300ms moves so we never flag
+                    let soft = ((mt as f64) * 0.024).clamp(35.0, 300.0) as u64;
+                    let hard = ((soft as f64) * 1.65).min((mt as f64) * 0.09) as u64;
                     return (soft, hard.max(soft));
                 }
             }

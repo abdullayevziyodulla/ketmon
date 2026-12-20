@@ -38,8 +38,9 @@ loadDotEnv();
 const TOKEN = process.env.LICHESS_TOKEN;
 const args = process.argv.slice(2);
 const CMD_UPGRADE = args.includes('--upgrade');
+const CMD_BULLET_ALL = args.includes('--bullet-all');
 const CMD_BULLET_ZERO = args.includes('--bullet0');
-const CMD_BULLET = args.includes('--bullet') || CMD_BULLET_ZERO;
+const CMD_BULLET = args.includes('--bullet') || CMD_BULLET_ZERO || CMD_BULLET_ALL;
 const CMD_MATCHMAKE = args.includes('--matchmake') || CMD_BULLET;
 const CHALLENGE_IDX = args.indexOf('--challenge');
 const CHALLENGE_TARGET = CHALLENGE_IDX !== -1 ? args[CHALLENGE_IDX + 1] : null;
@@ -48,11 +49,11 @@ const MAX_CONCURRENT_GAMES = GAMES_IDX !== -1 ? Math.max(1, Math.min(4, parseInt
 const CASUAL_MODE = args.includes('--casual');
 
 const MOVE_OVERHEAD_MS = Math.max(
-  100,
+  60,
   parseInt(process.env.KETMON_OVERHEAD_MS || '', 10) || (CMD_BULLET ? 420 : 600)
 );
 const ENGINE_HASH_MB = Math.max(16, Math.min(512, parseInt(process.env.KETMON_HASH_MB || '', 10) || 64));
-const ALLOWED_SPEEDS = new Set(['bullet', 'blitz', 'rapid', 'classical']);
+const ALLOWED_SPEEDS = new Set(['ultraBullet', 'bullet', 'blitz', 'rapid', 'classical']);
 
 if (!TOKEN) {
   console.error('\nMissing LICHESS_TOKEN!');
@@ -432,10 +433,11 @@ async function runBot() {
         try {
           const myClockMs = myColor === 'white' ? (state.wtime ?? 60000) : (state.btime ?? 60000);
           const myIncMs = myColor === 'white' ? (state.winc ?? 0) : (state.binc ?? 0);
-          const lowNoInc = myIncMs === 0 && myClockMs < 10000;
+          // Skip external HTTP book/Syzygy lookups in UltraBullet or low-clock zero-inc games (use 0ms RAM OwnBook!)
+          const skipExternalHttp = myIncMs === 0 && myClockMs <= 20000;
 
-          // Cloud Masters Opening Explorer for first 10 full moves (skip in <10s zero-inc scrambles)
-          if (moves.length < 20 && !lowNoInc) {
+          // Cloud Masters Opening Explorer for first 10 full moves
+          if (moves.length < 20 && !skipExternalHttp) {
             const master = await probeCloudMastersBook(board.toFen(), myColor === 'white');
             if (master && master.uci && board.parseUciMove(master.uci)) {
               const mRes = await apiFetch(`/api/bot/game/${gameId}/move/${master.uci}`, { method: 'POST' });
@@ -448,9 +450,9 @@ async function runBot() {
             }
           }
 
-          // 7-piece Cloud Syzygy Tablebase (skip in <10s zero-inc scrambles so HTTP latency never flags us)
+          // 7-piece Cloud Syzygy Tablebase
           const totalPieces = board.pieceCount[0] + board.pieceCount[1];
-          if (totalPieces <= 7 && board.castling === 0 && !lowNoInc) {
+          if (totalPieces <= 7 && board.castling === 0 && !skipExternalHttp) {
             const tb = await probeSyzygyTablebase(board.toFen());
             if (tb && tb.uci && board.parseUciMove(tb.uci)) {
               const tbRes = await apiFetch(`/api/bot/game/${gameId}/move/${tb.uci}`, { method: 'POST' });
@@ -461,8 +463,9 @@ async function runBot() {
             }
           }
 
-          const wtime = Math.max(50, (state.wtime || 60000) - MOVE_OVERHEAD_MS);
-          const btime = Math.max(50, (state.btime || 60000) - MOVE_OVERHEAD_MS);
+          const effOverhead = skipExternalHttp ? Math.min(MOVE_OVERHEAD_MS, 60) : MOVE_OVERHEAD_MS;
+          const wtime = Math.max(40, (state.wtime || 60000) - effOverhead);
+          const btime = Math.max(40, (state.btime || 60000) - effOverhead);
           const winc = state.winc || 0;
           const binc = state.binc || 0;
 
@@ -536,7 +539,16 @@ async function runBot() {
   // Optional auto-matchmaking loop (--matchmake for Blitz, --bullet for Bullet)
   if (CMD_MATCHMAKE) {
     const perfKey = CMD_BULLET ? 'bullet' : 'blitz';
-    const clocks = CMD_BULLET_ZERO
+    const clocks = CMD_BULLET_ALL
+      ? [
+          [15, 0],  // 1/4+0 UltraBullet
+          [30, 0],  // 1/2+0 HyperBullet
+          [60, 0],  // 1+0 Bullet
+          [60, 1],  // 1+1 Bullet
+          [120, 0], // 2+0 Bullet
+          [120, 1], // 2+1 Bullet
+        ]
+      : CMD_BULLET_ZERO
       ? [
           [60, 0], // 1+0 bullet (no increment)
         ]
@@ -552,7 +564,9 @@ async function runBot() {
           [180, 1], // 3+1 blitz
           [180, 2], // 3+2 blitz
         ];
-    const modeLabel = CMD_BULLET_ZERO
+    const modeLabel = CMD_BULLET_ALL
+      ? 'All Bullet + UltraBullet (1/4+0, 1/2+0, 1+0, 1+1, 2+0, 2+1)'
+      : CMD_BULLET_ZERO
       ? 'Bullet 1+0 (no increment)'
       : CMD_BULLET
       ? 'Bullet 2+1 / 1+1'
