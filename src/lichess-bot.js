@@ -42,10 +42,11 @@ const CMD_MATCHMAKE = args.includes('--matchmake') || args.includes('--bullet');
 const CMD_BULLET = args.includes('--bullet');
 const CHALLENGE_IDX = args.indexOf('--challenge');
 const CHALLENGE_TARGET = CHALLENGE_IDX !== -1 ? args[CHALLENGE_IDX + 1] : null;
+const GAMES_IDX = args.indexOf('--games');
+const MAX_CONCURRENT_GAMES = GAMES_IDX !== -1 ? Math.max(1, Math.min(4, parseInt(args[GAMES_IDX + 1], 10) || 2)) : 2;
 const CASUAL_MODE = args.includes('--casual');
 
 const MOVE_OVERHEAD_MS = CMD_BULLET ? 420 : 600;
-const MAX_CONCURRENT_GAMES = 1;
 const ALLOWED_SPEEDS = new Set(['bullet', 'blitz', 'rapid', 'classical']);
 
 if (!TOKEN) {
@@ -365,19 +366,31 @@ async function runBot() {
     process.exit(1);
   }
 
-  const engine = createEngineRunner();
   const activeGames = new Set();
+  const activeEngines = new Set();
   const recentlyChallenged = new Map(); // botId -> timestamp
   const permanentSkip = new Set(); // bots that declined with nobot / casual
   let pendingOutgoingChallenge = false;
+
+  const cleanupAllEngines = () => {
+    for (const eng of activeEngines) {
+      try { eng.terminate(); } catch {}
+    }
+    activeEngines.clear();
+  };
+  process.on('SIGINT', () => { cleanupAllEngines(); process.exit(0); });
+  process.on('SIGTERM', () => { cleanupAllEngines(); process.exit(0); });
+  process.on('exit', cleanupAllEngines);
 
   async function playGame(gameId) {
     if (activeGames.has(gameId)) return;
     activeGames.add(gameId);
     pendingOutgoingChallenge = false;
+    const engine = createEngineRunner();
+    activeEngines.add(engine);
     engine.newGame();
 
-    console.log(`\n[Game ${gameId}] Joined -> https://lichess.org/${gameId}`);
+    console.log(`\n[Game ${gameId}] Joined (${activeGames.size}/${MAX_CONCURRENT_GAMES} active) -> https://lichess.org/${gameId}`);
     const ac = new AbortController();
 
     try {
@@ -489,11 +502,16 @@ async function runBot() {
       }
     } finally {
       activeGames.delete(gameId);
+      activeEngines.delete(engine);
+      engine.terminate();
       try {
         account = await getAccount();
         console.log(`[Ratings Updated] ${formatRatings(account)}`);
       } catch {
         // ignore transient refresh failure
+      }
+      if (tryMatchmake && activeGames.size < MAX_CONCURRENT_GAMES) {
+        setTimeout(tryMatchmake, 2000);
       }
     }
   }
@@ -522,7 +540,7 @@ async function runBot() {
           [180, 2], // 3+2 blitz
         ];
     console.log(
-      `[Matchmake] Auto-matchmaking enabled (${CMD_BULLET ? 'Bullet 2+1 / 1+1' : 'Blitz 3+2 / 5+3'} rated vs idle online bots)`
+      `[Matchmake] Auto-matchmaking enabled (${CMD_BULLET ? 'Bullet 2+1 / 1+1' : 'Blitz 3+2 / 5+3'} rated, up to ${MAX_CONCURRENT_GAMES} concurrent games)`
     );
     let clockIdx = 0;
 
@@ -575,7 +593,7 @@ async function runBot() {
         } else {
           // Cancel unanswered challenge after 14s so we move on cleanly
           setTimeout(async () => {
-            if (pendingOutgoingChallenge && activeGames.size === 0) {
+            if (pendingOutgoingChallenge && activeGames.size < MAX_CONCURRENT_GAMES) {
               await cancelChallenge(chId);
               pendingOutgoingChallenge = false;
               setTimeout(tryMatchmake, 1500);
@@ -632,7 +650,7 @@ async function runBot() {
             );
           }
           pendingOutgoingChallenge = false;
-          if (tryMatchmake && activeGames.size === 0 && ev.type === 'challengeDeclined') {
+          if (tryMatchmake && activeGames.size < MAX_CONCURRENT_GAMES && ev.type === 'challengeDeclined') {
             setTimeout(tryMatchmake, 2500);
           }
         } else if (ev.type === 'gameStart') {
