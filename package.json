@@ -12,7 +12,8 @@
     "web": "node src/server.js",
     "lichess": "node src/lichess-bot.js",
     "lichess:upgrade": "node src/lichess-bot.js --upgrade",
-    "lichess:matchmake": "node src/lichess-bot.js --matchmake"
+    "lichess:matchmake": "node src/lichess-bot.js --matchmake",
+    "lichess:bullet": "node src/lichess-bot.js --bullet"
   },
   "engines": {
     "node": ">=18.0.0"

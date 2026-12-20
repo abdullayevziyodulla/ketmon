@@ -38,12 +38,13 @@ loadDotEnv();
 const TOKEN = process.env.LICHESS_TOKEN;
 const args = process.argv.slice(2);
 const CMD_UPGRADE = args.includes('--upgrade');
-const CMD_MATCHMAKE = args.includes('--matchmake');
+const CMD_MATCHMAKE = args.includes('--matchmake') || args.includes('--bullet');
+const CMD_BULLET = args.includes('--bullet');
 const CHALLENGE_IDX = args.indexOf('--challenge');
 const CHALLENGE_TARGET = CHALLENGE_IDX !== -1 ? args[CHALLENGE_IDX + 1] : null;
 const CASUAL_MODE = args.includes('--casual');
 
-const MOVE_OVERHEAD_MS = 600;
+const MOVE_OVERHEAD_MS = CMD_BULLET ? 420 : 600;
 const MAX_CONCURRENT_GAMES = 1;
 const ALLOWED_SPEEDS = new Set(['bullet', 'blitz', 'rapid', 'classical']);
 
@@ -505,27 +506,35 @@ async function runBot() {
 
   let tryMatchmake = null;
 
-  // Optional auto-matchmaking loop (--matchmake)
+  // Optional auto-matchmaking loop (--matchmake for Blitz, --bullet for Bullet)
   if (CMD_MATCHMAKE) {
-    console.log('[Matchmake] Auto-matchmaking enabled (Blitz rated vs idle online bots)');
-    const blitzClocks = [
-      [180, 2], // 3+2
-      [300, 3], // 5+3
-      [180, 1], // 3+1
-      [180, 2], // 3+2
-    ];
+    const perfKey = CMD_BULLET ? 'bullet' : 'blitz';
+    const clocks = CMD_BULLET
+      ? [
+          [120, 1], // 2+1 bullet
+          [60, 1],  // 1+1 bullet
+          [120, 1], // 2+1 bullet
+        ]
+      : [
+          [180, 2], // 3+2 blitz
+          [300, 3], // 5+3 blitz
+          [180, 1], // 3+1 blitz
+          [180, 2], // 3+2 blitz
+        ];
+    console.log(
+      `[Matchmake] Auto-matchmaking enabled (${CMD_BULLET ? 'Bullet 2+1 / 1+1' : 'Blitz 3+2 / 5+3'} rated vs idle online bots)`
+    );
     let clockIdx = 0;
 
     tryMatchmake = async () => {
       if (activeGames.size >= MAX_CONCURRENT_GAMES || pendingOutgoingChallenge) return;
       try {
         const bots = await fetchOnlineBots(180);
-        const blitzPerf = account.perfs?.blitz;
-        const rawRating = blitzPerf?.rating || 2000;
+        const myPerf = account.perfs?.[perfKey];
+        const rawRating = myPerf?.rating || 2200;
         const now = Date.now();
 
-        // Match within ±450 of our current displayed Lichess rating (so target bots' max_rating_diff accepts us!)
-        // Once provisional 3001? drops after a game vs a 2600+ bot, this naturally tracks Ketmon's true Elo.
+        // Match within ±450 of our current displayed rating for this speed
         const minTarget = rawRating - 450;
         const maxTarget = rawRating + 450;
 
@@ -534,7 +543,7 @@ async function runBot() {
           if (!id || id === myId || permanentSkip.has(id)) return false;
           const last = recentlyChallenged.get(id) || 0;
           if (now - last < 8 * 60 * 1000) return false;
-          const r = b.perfs?.blitz?.rating;
+          const r = b.perfs?.[perfKey]?.rating;
           return r && r >= minTarget && r <= maxTarget;
         });
 
@@ -553,12 +562,12 @@ async function runBot() {
         const pool = idlePool.length > 0 ? idlePool : initialPool;
 
         const pick = pool[Math.floor(Math.random() * pool.length)];
-        const [limitSec, incSec] = blitzClocks[clockIdx++ % blitzClocks.length];
+        const [limitSec, incSec] = clocks[clockIdx++ % clocks.length];
         recentlyChallenged.set(pick.id.toLowerCase(), now);
         pendingOutgoingChallenge = true;
 
-        const pickRating = pick.perfs?.blitz?.rating || '?';
-        console.log(`[Matchmake] Trying ${pick.username} (${pickRating} blitz) — ${limitSec / 60}+${incSec} rated`);
+        const pickRating = pick.perfs?.[perfKey]?.rating || '?';
+        console.log(`[Matchmake] Trying ${pick.username} (${pickRating} ${perfKey}) — ${limitSec / 60}+${incSec} rated`);
         const chId = await sendChallenge(pick.username, !CASUAL_MODE, limitSec, incSec);
         if (!chId) {
           pendingOutgoingChallenge = false;
