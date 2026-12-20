@@ -317,7 +317,7 @@ async function sendChallenge(username, rated = !CASUAL_MODE, limitSec = 180, inc
   if (!res.ok) {
     const txt = await res.text();
     console.log(`[Matchmake] Challenge to ${username} declined/failed (${res.status}): ${txt.slice(0, 140)}`);
-    return null;
+    return res.status === 429 ? 'RATE_LIMITED' : null;
   }
   const data = await res.json().catch(() => ({}));
   const challengeId = data.challenge?.id || data.id || null;
@@ -541,8 +541,7 @@ async function runBot() {
     const perfKey = CMD_BULLET ? 'bullet' : 'blitz';
     const clocks = CMD_BULLET_ALL
       ? [
-          [15, 0],  // 1/4+0 UltraBullet
-          [30, 0],  // 1/2+0 HyperBullet
+          [30, 0],  // 1/2+0 HyperBullet (fastest Lichess BOT API allows)
           [60, 0],  // 1+0 Bullet
           [60, 1],  // 1+1 Bullet
           [120, 0], // 2+0 Bullet
@@ -565,7 +564,7 @@ async function runBot() {
           [180, 2], // 3+2 blitz
         ];
     const modeLabel = CMD_BULLET_ALL
-      ? 'All Bullet + UltraBullet (1/4+0, 1/2+0, 1+0, 1+1, 2+0, 2+1)'
+      ? 'All Bullet (1/2+0 Hyper, 1+0, 1+1, 2+0, 2+1)'
       : CMD_BULLET_ZERO
       ? 'Bullet 1+0 (no increment)'
       : CMD_BULLET
@@ -619,9 +618,13 @@ async function runBot() {
         const pickRating = pick.perfs?.[perfKey]?.rating || '?';
         console.log(`[Matchmake] Trying ${pick.username} (${pickRating} ${perfKey}) — ${limitSec / 60}+${incSec} rated`);
         const chId = await sendChallenge(pick.username, !CASUAL_MODE, limitSec, incSec);
-        if (!chId) {
+        if (chId === 'RATE_LIMITED') {
           pendingOutgoingChallenge = false;
-          setTimeout(tryMatchmake, 2500);
+          console.log('[Matchmake] Lichess 429 rate limit — backing off 65s');
+          setTimeout(tryMatchmake, 65000);
+        } else if (!chId) {
+          pendingOutgoingChallenge = false;
+          setTimeout(tryMatchmake, 4500);
         } else {
           // Cancel unanswered challenge after 14s so we move on cleanly
           setTimeout(async () => {
