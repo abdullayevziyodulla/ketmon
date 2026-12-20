@@ -1,0 +1,12 @@
+app = "ketmon-lichess-bot"
+primary_region = "cdg"
+
+# Background worker only (no [http_service], no public IPv4 needed)
+# Switch to Bullet anytime by changing --matchmake to --bullet
+[processes]
+  worker = "node src/lichess-bot.js --matchmake --games 1"
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 1
+  memory = "512mb"

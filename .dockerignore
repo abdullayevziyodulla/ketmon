@@ -1,0 +1,9 @@
+.git
+.gitignore
+.env
+.env.*
+node_modules
+engine-rs/target
+engine-rs/target-staging
+*.log
+*.bat
