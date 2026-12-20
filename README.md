@@ -1,4 +1,4 @@
-# Ketmon 3.0
+# Ketmon 1.0
 
 A **zero-dependency chess engine built completely from scratch in JavaScript/Node.js**, featuring an interactive dark-studio Web UI, full UCI protocol support, and a native Lichess BOT runner (`BOT KetmonChess`).
 

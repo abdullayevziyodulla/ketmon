@@ -4,7 +4,7 @@ import { Searcher } from './search.js';
 import { probeBook } from './book.js';
 import { START_FEN, moveToUci } from './constants.js';
 
-export const ENGINE_NAME = 'Ketmon 3.0';
+export const ENGINE_NAME = 'Ketmon 1.0';
 export const ENGINE_AUTHOR = 'Built from scratch in JS';
 
 export class ChessEngine {
