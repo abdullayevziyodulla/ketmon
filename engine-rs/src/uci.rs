@@ -19,6 +19,7 @@ enum WorkerCmd {
     NewGame,
     SetHash(usize),
     SetOwnBook(bool),
+    SetMultiPv(usize),
     Position(String, Vec<String>),
     Go(SearchOptions),
     DebugBoard,
@@ -146,6 +147,9 @@ pub fn run_uci_loop() {
                     WorkerCmd::SetOwnBook(v) => {
                         searcher.own_book = v;
                     }
+                    WorkerCmd::SetMultiPv(n) => {
+                        searcher.multi_pv = n.clamp(1, 16);
+                    }
                     WorkerCmd::Position(fen, moves) => {
                         if let Err(e) = board.load_fen(&fen) {
                             println!("info string error: {}", e);
@@ -203,6 +207,7 @@ pub fn run_uci_loop() {
                 println!("id author {}", ENGINE_AUTHOR);
                 println!("option name Hash type spin default 64 min 1 max 1024");
                 println!("option name OwnBook type check default true");
+                println!("option name MultiPV type spin default 1 min 1 max 16");
                 println!("uciok");
                 let _ = io::stdout().flush();
             }
@@ -226,6 +231,10 @@ pub fn run_uci_loop() {
                         }
                     } else if name == "ownbook" {
                         let _ = tx.send(WorkerCmd::SetOwnBook(val.eq_ignore_ascii_case("true")));
+                    } else if name == "multipv" {
+                        if let Ok(n) = val.parse::<usize>() {
+                            let _ = tx.send(WorkerCmd::SetMultiPv(n));
+                        }
                     }
                 }
             }

@@ -22,20 +22,7 @@ let coachEnabled = true;
 let liveLines = []; // Latest MultiPV suggestions for current position
 let hoveredRank = null;
 let eveTimer = null;
-
-// Worker setup with SharedArrayBuffer atomic searchId for race-free instant interruption
-const hasSAB = typeof SharedArrayBuffer !== 'undefined';
-const stopBuffer = hasSAB ? new SharedArrayBuffer(4) : null;
-const stopFlag = stopBuffer ? new Int32Array(stopBuffer) : null;
-let worker = null;
-
-function createWorker() {
-  if (worker) worker.terminate();
-  worker = new Worker('./worker.js', { type: 'module' });
-  worker.onmessage = handleWorkerMessage;
-  worker.postMessage({ type: 'init', stopBuffer });
-}
-createWorker();
+let activeStream = null; // Live Server-Sent Events stream from Rust Ketmon 2.0 server
 
 // DOM elements
 const boardEl = document.getElementById('chessboard');
@@ -67,11 +54,7 @@ const topCaptured = document.getElementById('topCaptured');
 const bottomCaptured = document.getElementById('bottomCaptured');
 
 function bumpSearchId() {
-  searchId++;
-  if (stopFlag) {
-    Atomics.store(stopFlag, 0, searchId);
-  }
-  return searchId;
+  return ++searchId;
 }
 
 function stopEngine() {
@@ -80,13 +63,41 @@ function stopEngine() {
     clearTimeout(eveTimer);
     eveTimer = null;
   }
-  if ((isSearching || isAnalyzing) && !stopFlag) {
-    createWorker();
+  if (activeStream) {
+    activeStream.close();
+    activeStream = null;
   }
   isSearching = false;
   isAnalyzing = false;
   thinkingBadge.classList.add('hidden');
   coachDot.classList.remove('live');
+}
+
+function openEngineStream(params, myId) {
+  const qs = new URLSearchParams(params);
+  const es = new EventSource(`/api/stream?${qs.toString()}`);
+  activeStream = es;
+  es.onmessage = (event) => {
+    if (myId !== searchId) {
+      es.close();
+      return;
+    }
+    try {
+      const msg = JSON.parse(event.data);
+      msg.searchId = myId;
+      handleEngineMessage(msg);
+      if (msg.type === 'bestmove' || msg.type === 'analysis_done') {
+        es.close();
+        if (activeStream === es) activeStream = null;
+      }
+    } catch {
+      // ignore malformed event
+    }
+  };
+  es.onerror = () => {
+    es.close();
+    if (activeStream === es) activeStream = null;
+  };
 }
 
 function getSearchOptions() {
@@ -141,13 +152,15 @@ function requestEngineMove() {
   coachMeta.textContent = 'Engine thinking...';
   renderEmptyCoachSlots('Engine thinking...');
 
-  worker.postMessage({
-    type: 'search',
-    searchId: myId,
+  const opts = getSearchOptions();
+  const params = {
+    mode: 'search',
     fen: startFen,
-    moves: moveHistory.map((m) => m.uci),
-    options: getSearchOptions(),
-  });
+    moves: moveHistory.map((m) => m.uci).join(' '),
+  };
+  if (opts.depth != null) params.depth = String(opts.depth);
+  else params.movetime = String(opts.movetime || 1000);
+  openEngineStream(params, myId);
 }
 
 function startBackgroundAnalysis() {
@@ -179,14 +192,15 @@ function startBackgroundAnalysis() {
   thinkingBadge.textContent = 'Analyzing';
   thinkingBadge.classList.remove('hidden');
 
-  worker.postMessage({
-    type: 'analyze',
-    searchId: myId,
-    fen: startFen,
-    moves: moveHistory.map((m) => m.uci),
-    multiPv: 3,
-    maxDepth: 22,
-  });
+  openEngineStream(
+    {
+      mode: 'analyze',
+      fen: startFen,
+      moves: moveHistory.map((m) => m.uci).join(' '),
+      multipv: '3',
+    },
+    myId
+  );
 }
 
 function formatScore(scoreWhite, isMate, mateWhite) {
@@ -389,8 +403,7 @@ function renderSuggestions(lines, depth, seldepth, nps) {
   renderArrows();
 }
 
-function handleWorkerMessage(event) {
-  const msg = event.data;
+function handleEngineMessage(msg) {
   if (msg.type === 'ready') return;
   if (msg.searchId !== searchId) return;
 
@@ -751,7 +764,7 @@ function startNewGame(fen = START_FEN) {
   legalFromSelected = [];
   liveLines = [];
   promoOverlay.classList.add('hidden');
-  worker.postMessage({ type: 'newgame' });
+  fetch('/api/newgame', { method: 'POST' }).catch(() => {});
 
   updateEvalBar(0, false, null);
   depthPill.textContent = 'DEPTH —';

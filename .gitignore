@@ -1,5 +1,6 @@
 .env
 node_modules/
 engine-rs/target/
+engine-rs/target-staging/
 *.log
 .DS_Store

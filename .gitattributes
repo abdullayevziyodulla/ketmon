@@ -1,0 +1,2 @@
+# Mark static inline SVG artwork so GitHub language stats reflect the engine code accurately
+web/pieces.js linguist-generated=true

@@ -42,6 +42,7 @@ pub struct SearchOptions {
     pub binc_ms: Option<u64>,
     pub movestogo: Option<u64>,
     pub max_nodes: Option<u64>,
+    pub multi_pv: usize,
     pub infinite: bool,
     pub use_book: bool,
     pub emit_uci: bool,
@@ -62,6 +63,7 @@ pub struct Searcher {
     pub tt: TranspositionTable,
     pub pawn_tt: PawnTable,
     pub own_book: bool,
+    pub multi_pv: usize,
 
     // Heuristics
     killers: [[Move; 2]; MAX_PLY + 4],
@@ -75,6 +77,8 @@ pub struct Searcher {
     static_eval: [i32; MAX_PLY + 4],
     move_stack: [Move; MAX_PLY + 4],
     excluded: [Move; MAX_PLY + 4],
+    root_excluded: [Move; 16],
+    root_excluded_len: usize,
 
     // Control & stats
     nodes: u64,
@@ -94,6 +98,7 @@ impl Searcher {
             tt: TranspositionTable::new(hash_mb),
             pawn_tt: PawnTable::new(),
             own_book: true,
+            multi_pv: 1,
             killers: [[Move::NONE; 2]; MAX_PLY + 4],
             history: [[[0; 64]; 64]; 2],
             counter_moves: [[[Move::NONE; 64]; 64]; 2],
@@ -103,6 +108,8 @@ impl Searcher {
             static_eval: [-INF; MAX_PLY + 4],
             move_stack: [Move::NONE; MAX_PLY + 4],
             excluded: [Move::NONE; MAX_PLY + 4],
+            root_excluded: [Move::NONE; 16],
+            root_excluded_len: 0,
             nodes: 0,
             seldepth: 0,
             stopped: false,
@@ -469,6 +476,11 @@ impl Searcher {
             if m == excluded {
                 continue;
             }
+            if is_root && self.root_excluded_len > 0 {
+                if self.root_excluded[..self.root_excluded_len].contains(&m) {
+                    continue;
+                }
+            }
 
             let is_capture = m.is_capture();
             let is_promo = m.is_promo();
@@ -646,7 +658,7 @@ impl Searcher {
             return if in_check { -MATE_SCORE + ply as i32 } else { 0 };
         }
 
-        if excluded.is_none() {
+        if excluded.is_none() && !(is_root && self.root_excluded_len > 0) {
             let bound = if best_score <= orig_alpha {
                 TT_UPPER
             } else if best_score >= beta {
@@ -701,12 +713,15 @@ impl Searcher {
     pub fn search(&mut self, board: &mut Board, opts: &SearchOptions) -> SearchResult {
         self.start_time = Instant::now();
 
-        // Instant built-in GM book for timed games
+        let multi_pv_req = if opts.multi_pv > 0 { opts.multi_pv } else { self.multi_pv };
+
+        // Instant built-in GM book for timed single-PV games
         let allow_book = self.own_book
             && opts.use_book
             && !opts.infinite
             && opts.depth.is_none()
-            && opts.max_nodes.is_none();
+            && opts.max_nodes.is_none()
+            && multi_pv_req <= 1;
         if allow_book {
             if let Some(book_mv) = probe_book(board) {
                 if opts.emit_uci {
@@ -732,6 +747,7 @@ impl Searcher {
         self.move_stack = [Move::NONE; MAX_PLY + 4];
         self.static_eval = [-INF; MAX_PLY + 4];
         self.excluded = [Move::NONE; MAX_PLY + 4];
+        self.root_excluded_len = 0;
 
         self.nodes = 0;
         self.seldepth = 0;
@@ -748,7 +764,7 @@ impl Searcher {
         let mut root_list = MoveList::new();
         generate_moves(board, &mut root_list, false);
         let mut first_legal = Move::NONE;
-        let mut legal_count = 0;
+        let mut legal_count = 0usize;
         for i in 0..root_list.len {
             let m = root_list.moves[i];
             if board.make_move(m) {
@@ -772,6 +788,8 @@ impl Searcher {
             };
         }
 
+        let multi_pv = multi_pv_req.clamp(1, legal_count.min(16));
+
         let mut best_move = first_legal;
         let mut best_score: i32 = 0;
         let mut best_pv = vec![first_legal];
@@ -782,91 +800,158 @@ impl Searcher {
             max_depth
         };
 
+        let format_score = |sc: i32| -> String {
+            if sc.abs() >= MATE_THRESHOLD {
+                let plies = MATE_SCORE - sc.abs();
+                let moves = (plies + 1) / 2;
+                let signed = if sc > 0 { moves } else { -moves };
+                format!("mate {}", signed)
+            } else {
+                format!("cp {}", sc)
+            }
+        };
+
         for depth in 1..=effective_max_depth {
             self.seldepth = 0;
-            let score;
 
-            if depth >= 5 && best_score.abs() < MATE_THRESHOLD {
-                let mut delta = 28;
-                let mut alpha = (best_score - delta).max(-INF);
-                let mut beta = (best_score + delta).min(INF);
-                let mut s;
-                loop {
-                    s = self.negamax(board, depth, alpha, beta, 0, true);
-                    if self.stopped {
-                        break;
+            if multi_pv == 1 {
+                self.root_excluded_len = 0;
+                let score;
+
+                if depth >= 5 && best_score.abs() < MATE_THRESHOLD {
+                    let mut delta = 28;
+                    let mut alpha = (best_score - delta).max(-INF);
+                    let mut beta = (best_score + delta).min(INF);
+                    let mut s;
+                    loop {
+                        s = self.negamax(board, depth, alpha, beta, 0, true);
+                        if self.stopped {
+                            break;
+                        }
+                        if s <= alpha {
+                            alpha = (alpha - delta).max(-INF);
+                            delta *= 2;
+                        } else if s >= beta {
+                            beta = (beta + delta).min(INF);
+                            delta *= 2;
+                        } else {
+                            break;
+                        }
+                        if delta > 1000 {
+                            alpha = -INF;
+                            beta = INF;
+                        }
                     }
-                    if s <= alpha {
-                        alpha = (alpha - delta).max(-INF);
-                        delta *= 2;
-                    } else if s >= beta {
-                        beta = (beta + delta).min(INF);
-                        delta *= 2;
-                    } else {
+                    score = s;
+                } else {
+                    score = self.negamax(board, depth, -INF, INF, 0, true);
+                }
+
+                if self.stopped && self.completed_depth >= 1 {
+                    break;
+                }
+
+                self.completed_depth = depth;
+                best_score = score;
+
+                let pv_len = self.pv_len[0];
+                if pv_len > 0 && !self.pv_table[0][0].is_none() {
+                    best_move = self.pv_table[0][0];
+                    best_pv = self.pv_table[0][0..pv_len].to_vec();
+                }
+
+                let elapsed_ms = (self.start_time.elapsed().as_millis() as u64).max(1);
+                let nps = (self.nodes * 1000) / elapsed_ms;
+
+                if opts.emit_uci {
+                    let pv_str: Vec<String> = best_pv.iter().map(|m| m.to_uci()).collect();
+                    println!(
+                        "info depth {} seldepth {} multipv 1 score {} nodes {} nps {} hashfull {} time {} pv {}",
+                        depth,
+                        self.seldepth,
+                        format_score(best_score),
+                        self.nodes,
+                        nps,
+                        self.tt.hashfull(),
+                        elapsed_ms,
+                        pv_str.join(" ")
+                    );
+                }
+
+                if best_score.abs() >= MATE_THRESHOLD && !opts.infinite {
+                    let plies = MATE_SCORE - best_score.abs();
+                    if plies <= depth {
                         break;
-                    }
-                    if delta > 1000 {
-                        alpha = -INF;
-                        beta = INF;
                     }
                 }
-                score = s;
+
+                if elapsed_ms >= self.soft_limit_ms {
+                    break;
+                }
             } else {
-                score = self.negamax(board, depth, -INF, INF, 0, true);
-            }
+                // MultiPV mode: find top N distinct root moves at this depth
+                self.root_excluded_len = 0;
+                let mut lines: Vec<(i32, Move, Vec<Move>)> = Vec::with_capacity(multi_pv);
 
-            if self.stopped && self.completed_depth >= 1 {
-                break;
-            }
+                for _ in 0..multi_pv {
+                    let sc = self.negamax(board, depth, -INF, INF, 0, true);
+                    if self.stopped && self.completed_depth >= 1 {
+                        break;
+                    }
+                    let pv_len = self.pv_len[0];
+                    let mv = if pv_len > 0 { self.pv_table[0][0] } else { Move::NONE };
+                    if mv.is_none() {
+                        break;
+                    }
+                    let pv = self.pv_table[0][0..pv_len].to_vec();
+                    lines.push((sc, mv, pv));
+                    self.root_excluded[self.root_excluded_len] = mv;
+                    self.root_excluded_len += 1;
+                }
 
-            self.completed_depth = depth;
-            best_score = score;
+                self.root_excluded_len = 0;
+                if self.stopped && self.completed_depth >= 1 {
+                    break;
+                }
+                if lines.is_empty() {
+                    break;
+                }
 
-            let pv_len = self.pv_len[0];
-            if pv_len > 0 && !self.pv_table[0][0].is_none() {
-                best_move = self.pv_table[0][0];
-                best_pv = self.pv_table[0][0..pv_len].to_vec();
-            }
+                lines.sort_by(|a, b| b.0.cmp(&a.0));
+                self.completed_depth = depth;
+                best_score = lines[0].0;
+                best_move = lines[0].1;
+                best_pv = lines[0].2.clone();
 
-            let elapsed_ms = (self.start_time.elapsed().as_millis() as u64).max(1);
-            let nps = (self.nodes * 1000) / elapsed_ms;
+                let elapsed_ms = (self.start_time.elapsed().as_millis() as u64).max(1);
+                let nps = (self.nodes * 1000) / elapsed_ms;
+                let hf = self.tt.hashfull();
 
-            if opts.emit_uci {
-                let score_str = if best_score.abs() >= MATE_THRESHOLD {
-                    let plies = MATE_SCORE - best_score.abs();
-                    let moves = (plies + 1) / 2;
-                    let signed = if best_score > 0 { moves } else { -moves };
-                    format!("mate {}", signed)
-                } else {
-                    format!("cp {}", best_score)
-                };
-                let pv_str: Vec<String> = best_pv.iter().map(|m| m.to_uci()).collect();
-                println!(
-                    "info depth {} seldepth {} score {} nodes {} nps {} hashfull {} time {} pv {}",
-                    depth,
-                    self.seldepth,
-                    score_str,
-                    self.nodes,
-                    nps,
-                    self.tt.hashfull(),
-                    elapsed_ms,
-                    pv_str.join(" ")
-                );
-            }
+                if opts.emit_uci {
+                    for (idx, (sc, _, pv)) in lines.iter().enumerate() {
+                        let pv_str: Vec<String> = pv.iter().map(|m| m.to_uci()).collect();
+                        println!(
+                            "info depth {} seldepth {} multipv {} score {} nodes {} nps {} hashfull {} time {} pv {}",
+                            depth,
+                            self.seldepth,
+                            idx + 1,
+                            format_score(*sc),
+                            self.nodes,
+                            nps,
+                            hf,
+                            elapsed_ms,
+                            pv_str.join(" ")
+                        );
+                    }
+                }
 
-            // Early exit when forced mate is proved inside current depth
-            if best_score.abs() >= MATE_THRESHOLD && !opts.infinite {
-                let plies = MATE_SCORE - best_score.abs();
-                if plies <= depth {
+                if elapsed_ms >= self.soft_limit_ms {
                     break;
                 }
             }
-
-            if elapsed_ms >= self.soft_limit_ms {
-                break;
-            }
         }
 
+        self.root_excluded_len = 0;
         SearchResult {
             best_move,
             score: best_score,

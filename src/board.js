@@ -19,8 +19,6 @@ import {
   SIDE_KEY_LO, SIDE_KEY_HI,
 } from './zobrist.js';
 
-import { SIGNED_MG_TABLE, SIGNED_EG_TABLE, PHASE_WEIGHT } from './pst.js';
-
 const MAX_HISTORY = 1024;
 const PROMO_PIECES = [QUEEN, ROOK, BISHOP, KNIGHT];
 
@@ -44,12 +42,6 @@ export class Board {
     this.hashLo = 0;
     this.hashHi = 0;
 
-    // O(1) incremental PeSTO & phase accumulators (White - Black)
-    this.mgScore = 0;
-    this.egScore = 0;
-    this.gamePhase = 0;
-    this.bishopCount = new Uint8Array(2);
-
     // Pre-allocated zero-GC undo stack
     this.plyIndex = 0;
     this.histCastling = new Uint8Array(MAX_HISTORY);
@@ -58,9 +50,6 @@ export class Board {
     this.histHashLo = new Uint32Array(MAX_HISTORY);
     this.histHashHi = new Uint32Array(MAX_HISTORY);
     this.histMove = new Int32Array(MAX_HISTORY);
-    this.histMg = new Int16Array(MAX_HISTORY);
-    this.histEg = new Int16Array(MAX_HISTORY);
-    this.histPhase = new Uint8Array(MAX_HISTORY);
 
     this.loadFen(fen);
   }
@@ -79,11 +68,6 @@ export class Board {
     this.fullmoveNumber = 1;
     this.hashLo = 0;
     this.hashHi = 0;
-    this.mgScore = 0;
-    this.egScore = 0;
-    this.gamePhase = 0;
-    this.bishopCount[0] = 0;
-    this.bishopCount[1] = 0;
     this.plyIndex = 0;
   }
 
@@ -95,12 +79,6 @@ export class Board {
     this.pieceList[ci][idx] = sq;
     this.listIdx[sq] = idx;
     if (type === KING) this.kingSq[ci] = sq;
-    else if (type === BISHOP) this.bishopCount[ci]++;
-
-    const pIdx = (piece << 7) | sq;
-    this.mgScore += SIGNED_MG_TABLE[pIdx];
-    this.egScore += SIGNED_EG_TABLE[pIdx];
-    this.gamePhase += PHASE_WEIGHT[type];
 
     const kIdx = (piece << 6) | sqTo64(sq);
     this.hashLo = (this.hashLo ^ PIECE_KEY_LO[kIdx]) >>> 0;
@@ -111,18 +89,11 @@ export class Board {
     const piece = this.squares[sq];
     this.squares[sq] = EMPTY;
     const ci = piece >> 3;
-    const type = piece & 7;
     const idx = this.listIdx[sq];
     const lastSq = this.pieceList[ci][--this.pieceCount[ci]];
     this.pieceList[ci][idx] = lastSq;
     this.listIdx[lastSq] = idx;
     this.listIdx[sq] = -1;
-    if (type === BISHOP) this.bishopCount[ci]--;
-
-    const pIdx = (piece << 7) | sq;
-    this.mgScore -= SIGNED_MG_TABLE[pIdx];
-    this.egScore -= SIGNED_EG_TABLE[pIdx];
-    this.gamePhase -= PHASE_WEIGHT[type];
 
     const kIdx = (piece << 6) | sqTo64(sq);
     this.hashLo = (this.hashLo ^ PIECE_KEY_LO[kIdx]) >>> 0;
@@ -140,11 +111,6 @@ export class Board {
     this.listIdx[from] = -1;
     if ((piece & 7) === KING) this.kingSq[ci] = to;
 
-    const pFrom = (piece << 7) | from;
-    const pTo = (piece << 7) | to;
-    this.mgScore += SIGNED_MG_TABLE[pTo] - SIGNED_MG_TABLE[pFrom];
-    this.egScore += SIGNED_EG_TABLE[pTo] - SIGNED_EG_TABLE[pFrom];
-
     const kFrom = (piece << 6) | sqTo64(from);
     const kTo = (piece << 6) | sqTo64(to);
     this.hashLo = (this.hashLo ^ PIECE_KEY_LO[kFrom] ^ PIECE_KEY_LO[kTo]) >>> 0;
@@ -154,12 +120,10 @@ export class Board {
   putPieceNoHash(sq, piece) {
     this.squares[sq] = piece;
     const ci = piece >> 3;
-    const type = piece & 7;
     const idx = this.pieceCount[ci]++;
     this.pieceList[ci][idx] = sq;
     this.listIdx[sq] = idx;
-    if (type === KING) this.kingSq[ci] = sq;
-    else if (type === BISHOP) this.bishopCount[ci]++;
+    if ((piece & 7) === KING) this.kingSq[ci] = sq;
   }
 
   removePieceNoHash(sq) {
@@ -171,7 +135,6 @@ export class Board {
     this.pieceList[ci][idx] = lastSq;
     this.listIdx[lastSq] = idx;
     this.listIdx[sq] = -1;
-    if ((piece & 7) === BISHOP) this.bishopCount[ci]--;
   }
 
   movePieceNoHash(from, to) {
@@ -643,9 +606,6 @@ export class Board {
     this.histHashLo[ply] = this.hashLo;
     this.histHashHi[ply] = this.hashHi;
     this.histMove[ply] = move;
-    this.histMg[ply] = this.mgScore;
-    this.histEg[ply] = this.egScore;
-    this.histPhase[ply] = this.gamePhase;
     this.plyIndex = ply + 1;
 
     // XOR out old castling & ep keys
@@ -760,9 +720,6 @@ export class Board {
     this.halfmoveClock = this.histHalfmove[ply];
     this.hashLo = this.histHashLo[ply];
     this.hashHi = this.histHashHi[ply];
-    this.mgScore = this.histMg[ply];
-    this.egScore = this.histEg[ply];
-    this.gamePhase = this.histPhase[ply];
   }
 
   makeNullMove() {
@@ -773,9 +730,6 @@ export class Board {
     this.histHashLo[ply] = this.hashLo;
     this.histHashHi[ply] = this.hashHi;
     this.histMove[ply] = 0;
-    this.histMg[ply] = this.mgScore;
-    this.histEg[ply] = this.egScore;
-    this.histPhase[ply] = this.gamePhase;
     this.plyIndex = ply + 1;
 
     if (this.epSquare !== -1) {

@@ -3,7 +3,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { Worker } from 'node:worker_threads';
 import { START_FEN } from './constants.js';
 import { Board } from './board.js';
 
@@ -258,50 +257,7 @@ function createEngineRunner() {
     };
   }
 
-  console.log('[Engine] Using JS worker fallback (build engine-rs for 8x faster Rust engine)');
-  const stopBuffer = new SharedArrayBuffer(4);
-  const stopFlag = new Int32Array(stopBuffer);
-  const worker = new Worker(new URL('./uci-worker.js', import.meta.url), {
-    workerData: { stopBuffer },
-  });
-
-  let pendingResolve = null;
-  let lastInfo = '';
-
-  worker.on('message', (msg) => {
-    if (msg.type !== 'stdout') return;
-    const line = msg.line;
-    if (line.startsWith('info depth ')) {
-      lastInfo = line;
-    } else if (line.startsWith('bestmove ')) {
-      const move = line.split(/\s+/)[1];
-      const r = pendingResolve;
-      pendingResolve = null;
-      if (r) r({ move, info: lastInfo });
-    }
-  });
-
-  return {
-    newGame() {
-      worker.postMessage({ type: 'ucinewgame' });
-    },
-    async findBestMove(fen, moves, options) {
-      Atomics.store(stopFlag, 0, 0);
-      lastInfo = '';
-      worker.postMessage({ type: 'position', fen, moves });
-      return new Promise((resolve) => {
-        pendingResolve = resolve;
-        worker.postMessage({ type: 'go', options });
-      });
-    },
-    stop() {
-      Atomics.store(stopFlag, 0, 1);
-    },
-    terminate() {
-      Atomics.store(stopFlag, 0, 1);
-      return worker.terminate();
-    },
-  };
+  throw new Error('Compiled Rust binary not found. Run `npm run build` inside chess-engine/ first.');
 }
 
 async function getAccount() {

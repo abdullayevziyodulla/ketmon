@@ -1,16 +1,18 @@
 {
   "name": "ketmon-chess-engine",
-  "version": "1.0.0",
-  "description": "Ketmon — from-scratch JavaScript/Node.js chess engine with 0x88 board, PeSTO tapered evaluation, PVS alpha-beta search, UCI protocol, Lichess bot, and playable Web UI.",
+  "version": "2.0.0",
+  "description": "Ketmon 2.0 — 64-bit bitboard chess engine written from scratch in Rust, with a dark-studio Web UI and native Lichess BOT runner.",
   "type": "module",
   "scripts": {
-    "uci": "node src/uci.js",
+    "build": "cargo build --release --manifest-path engine-rs/Cargo.toml",
+    "test": "cargo test --release --manifest-path engine-rs/Cargo.toml",
+    "perft": "cargo run --release --manifest-path engine-rs/Cargo.toml -- --perft",
+    "bench": "cargo run --release --manifest-path engine-rs/Cargo.toml -- --bench",
+    "uci": "cargo run --release --manifest-path engine-rs/Cargo.toml",
     "web": "node src/server.js",
     "lichess": "node src/lichess-bot.js",
     "lichess:upgrade": "node src/lichess-bot.js --upgrade",
-    "lichess:matchmake": "node src/lichess-bot.js --matchmake",
-    "perft": "node test/perft.js",
-    "test": "node test/test.js"
+    "lichess:matchmake": "node src/lichess-bot.js --matchmake"
   },
   "engines": {
     "node": ">=18.0.0"
