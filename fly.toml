@@ -1,6 +1,12 @@
 app = "ketmon-lichess-bot"
 primary_region = "fra"
 
+[env]
+  # 256 MB TT fits cleanly inside 512 MB RAM (~325 MB total) for 4x larger hash at $0 extra cost
+  KETMON_HASH_MB = "256"
+  # Frankfurt -> Lichess (France) ping is ~12ms, so tighter overhead saves extra search time
+  KETMON_OVERHEAD_MS = "200"
+
 # Background worker only (no [http_service], no public IPv4 needed)
 # Switch to Bullet anytime by changing --matchmake to --bullet
 [processes]

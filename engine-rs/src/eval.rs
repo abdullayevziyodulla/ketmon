@@ -8,21 +8,24 @@ use crate::bitboard::{
 use crate::board::Board;
 use crate::types::*;
 
-const LAZY_MARGIN: i32 = 240;
+const LAZY_MARGIN: i32 = 260;
 
 const PASSED_MG: [i32; 8] = [0, 5, 10, 18, 34, 60, 95, 0];
 const PASSED_EG: [i32; 8] = [0, 10, 18, 34, 64, 110, 175, 0];
 
 const OUTPOST_WHITE: u64 = RANK_4 | RANK_5 | RANK_6;
 const OUTPOST_BLACK: u64 = RANK_3 | RANK_4 | RANK_5;
+const DARK_SQUARES: u64 = 0xAA55_AA55_AA55_AA55;
 
-// 65,536-entry Pawn Structure Hash Table (~1 MB, ~95%+ hit rate)
+// 65,536-entry Pawn Structure Hash Table (~2 MB, ~95%+ hit rate, caches passed-pawn masks too)
 const PAWN_TT_SIZE: usize = 1 << 16;
 const PAWN_TT_MASK: usize = PAWN_TT_SIZE - 1;
 
 #[derive(Copy, Clone, Default)]
 struct PawnEntry {
     key: u64,
+    w_passers: u64,
+    b_passers: u64,
     mg: i16,
     eg: i16,
 }
@@ -43,33 +46,37 @@ impl PawnTable {
     }
 
     #[inline(always)]
-    fn probe_or_compute(&mut self, board: &Board, w_pawn_atk: u64, b_pawn_atk: u64) -> (i32, i32) {
+    fn probe_or_compute(&mut self, board: &Board, w_pawn_atk: u64, b_pawn_atk: u64) -> (i32, i32, u64, u64) {
         let key = board.pawn_hash;
         let idx = (key as usize) & PAWN_TT_MASK;
         let e = unsafe { *self.entries.get_unchecked(idx) };
         if e.key == key && key != 0 {
-            return (e.mg as i32, e.eg as i32);
+            return (e.mg as i32, e.eg as i32, e.w_passers, e.b_passers);
         }
 
-        let (mg, eg) = eval_pawns(board, w_pawn_atk, b_pawn_atk);
+        let (mg, eg, w_passers, b_passers) = eval_pawns(board, w_pawn_atk, b_pawn_atk);
         unsafe {
             *self.entries.get_unchecked_mut(idx) = PawnEntry {
                 key,
+                w_passers,
+                b_passers,
                 mg: mg as i16,
                 eg: eg as i16,
             };
         }
-        (mg, eg)
+        (mg, eg, w_passers, b_passers)
     }
 }
 
-fn eval_pawns(board: &Board, w_pawn_atk: u64, b_pawn_atk: u64) -> (i32, i32) {
+fn eval_pawns(board: &Board, w_pawn_atk: u64, b_pawn_atk: u64) -> (i32, i32, u64, u64) {
     let wp = board.piece_bb(WHITE, PAWN);
     let bp = board.piece_bb(BLACK, PAWN);
     let t = tables();
 
     let mut mg = 0i32;
     let mut eg = 0i32;
+    let mut w_passers = 0u64;
+    let mut b_passers = 0u64;
 
     // Doubled & isolated pawns via file bitmasks
     for f in 0..8 {
@@ -114,6 +121,7 @@ fn eval_pawns(board: &Board, w_pawn_atk: u64, b_pawn_atk: u64) -> (i32, i32) {
             // Ensure no own pawn strictly ahead on same file
             let ahead_same = t.passed_mask[WHITE][sq] & FILES[sq & 7];
             if (ahead_same & wp) == 0 {
+                w_passers |= bit(sq);
                 let r = sq >> 3;
                 mg += PASSED_MG[r];
                 eg += PASSED_EG[r];
@@ -131,6 +139,7 @@ fn eval_pawns(board: &Board, w_pawn_atk: u64, b_pawn_atk: u64) -> (i32, i32) {
         if (t.passed_mask[BLACK][sq] & wp) == 0 {
             let ahead_same = t.passed_mask[BLACK][sq] & FILES[sq & 7];
             if (ahead_same & bp) == 0 {
+                b_passers |= bit(sq);
                 let rel_r = 7 - (sq >> 3);
                 mg -= PASSED_MG[rel_r];
                 eg -= PASSED_EG[rel_r];
@@ -142,11 +151,28 @@ fn eval_pawns(board: &Board, w_pawn_atk: u64, b_pawn_atk: u64) -> (i32, i32) {
         }
     }
 
-    (mg, eg)
+    (mg, eg, w_passers, b_passers)
+}
+
+#[inline(always)]
+fn chebyshev_dist(a: usize, b: usize) -> i32 {
+    let dr = ((a >> 3) as i32 - (b >> 3) as i32).abs();
+    let df = ((a & 7) as i32 - (b & 7) as i32).abs();
+    dr.max(df)
+}
+
+#[inline(always)]
+pub fn evaluate_exact(board: &Board, pawn_tt: &mut PawnTable) -> i32 {
+    evaluate_inner(board, pawn_tt, -INF, INF, false)
 }
 
 #[inline(always)]
 pub fn evaluate(board: &Board, pawn_tt: &mut PawnTable, alpha: i32, beta: i32) -> i32 {
+    evaluate_inner(board, pawn_tt, alpha, beta, true)
+}
+
+#[inline(always)]
+fn evaluate_inner(board: &Board, pawn_tt: &mut PawnTable, alpha: i32, beta: i32, allow_lazy: bool) -> i32 {
     // === PASS 1: O(1) Incremental Material + PeSTO + Bishop Pair ===
     let mut mg = board.mg;
     let mut eg = board.eg;
@@ -165,8 +191,8 @@ pub fn evaluate(board: &Board, pawn_tt: &mut PawnTable, alpha: i32, beta: i32) -
     let mg_phase = board.phase.min(24);
     let eg_phase = 24 - mg_phase;
 
-    // Lazy Evaluation fast exit (skips positional work when far outside alpha/beta)
-    if mg_phase > 6 && (alpha > -INF + 500 || beta < INF - 500) {
+    // Lazy Evaluation fast exit (only in quiescence when far outside alpha/beta)
+    if allow_lazy && mg_phase > 6 && (alpha > -INF + 500 || beta < INF - 500) {
         let fast = (mg * mg_phase + eg * eg_phase) / 24;
         let lazy = if board.side == WHITE { fast } else { -fast } + 12;
         if lazy - LAZY_MARGIN >= beta || lazy + LAZY_MARGIN <= alpha {
@@ -181,9 +207,17 @@ pub fn evaluate(board: &Board, pawn_tt: &mut PawnTable, alpha: i32, beta: i32) -
     let w_pawn_atk = white_pawn_attacks(wp);
     let b_pawn_atk = black_pawn_attacks(bp);
 
-    let (pmg, peg) = pawn_tt.probe_or_compute(board, w_pawn_atk, b_pawn_atk);
+    let (pmg, peg, w_passers, b_passers) = pawn_tt.probe_or_compute(board, w_pawn_atk, b_pawn_atk);
     mg += pmg;
     eg += peg;
+
+    // Pawn threats against enemy non-pawn pieces (calibrated mild bonus)
+    let b_non_pawn = board.colors[BLACK] & !bp & !board.piece_bb(BLACK, KING);
+    let w_non_pawn = board.colors[WHITE] & !wp & !board.piece_bb(WHITE, KING);
+    let w_pawn_threats = (w_pawn_atk & b_non_pawn).count_ones() as i32;
+    let b_pawn_threats = (b_pawn_atk & w_non_pawn).count_ones() as i32;
+    mg += (w_pawn_threats - b_pawn_threats) * 18;
+    eg += (w_pawn_threats - b_pawn_threats) * 14;
 
     let occ = board.occ();
     let t = tables();
@@ -390,7 +424,92 @@ pub fn evaluate(board: &Board, pawn_tt: &mut PawnTable, alpha: i32, beta: i32) -
         }
     }
 
+    // Dynamic Passed-Pawn Endgame Terms (King proximity, unblocked push, rook behind passer)
+    if w_passers != 0 || b_passers != 0 {
+        let w_rooks = board.piece_bb(WHITE, ROOK);
+        let b_rooks = board.piece_bb(BLACK, ROOK);
+
+        let mut p = w_passers;
+        while p != 0 {
+            let sq = pop_lsb(&mut p);
+            let r = sq >> 3;
+            if r >= 3 {
+                let push_sq = sq + 8;
+                let w = (r as i32 - 2) * 3;
+                eg += chebyshev_dist(bk_sq, push_sq) * w;
+                eg -= chebyshev_dist(wk_sq, push_sq) * (w / 2);
+                if (occ & bit(push_sq)) == 0 {
+                    mg += w;
+                    eg += w * 2;
+                }
+            }
+            let behind = FILES[sq & 7] & ((1u64 << sq).wrapping_sub(1));
+            if (w_rooks & behind) != 0 {
+                mg += 10;
+                eg += 20;
+            }
+            if (b_rooks & behind) != 0 {
+                mg -= 5;
+                eg -= 12;
+            }
+        }
+
+        p = b_passers;
+        while p != 0 {
+            let sq = pop_lsb(&mut p);
+            let rel_r = 7 - (sq >> 3);
+            if rel_r >= 3 {
+                let push_sq = sq - 8;
+                let w = (rel_r as i32 - 2) * 3;
+                eg -= chebyshev_dist(wk_sq, push_sq) * w;
+                eg += chebyshev_dist(bk_sq, push_sq) * (w / 2);
+                if (occ & bit(push_sq)) == 0 {
+                    mg -= w;
+                    eg -= w * 2;
+                }
+            }
+            let behind = FILES[sq & 7] & (!0u64 << (sq + 1));
+            if (b_rooks & behind) != 0 {
+                mg -= 10;
+                eg -= 20;
+            }
+            if (w_rooks & behind) != 0 {
+                mg += 5;
+                eg += 12;
+            }
+        }
+    }
+
     let mut score = (mg * mg_phase + eg * eg_phase) / 24;
+
+    // Opposite-Colored Bishops endgame draw scaling
+    if mg_phase <= 4
+        && w_bishops.count_ones() == 1
+        && b_bishops.count_ones() == 1
+        && (board.piece_bb(WHITE, QUEEN)
+            | board.piece_bb(BLACK, QUEEN)
+            | board.piece_bb(WHITE, ROOK)
+            | board.piece_bb(BLACK, ROOK)
+            | board.piece_bb(WHITE, KNIGHT)
+            | board.piece_bb(BLACK, KNIGHT))
+            == 0
+        && ((w_bishops & DARK_SQUARES) != 0) != ((b_bishops & DARK_SQUARES) != 0)
+    {
+        score = (score * 58) / 100;
+    }
+
+    // Lone minor piece with zero pawns cannot force checkmate
+    if score > 0 && wp == 0 {
+        let w_others = board.colors[WHITE] ^ bit(wk_sq);
+        if w_others.count_ones() == 1 && (w_others & (board.piece_bb(WHITE, KNIGHT) | w_bishops)) != 0 {
+            score /= 8;
+        }
+    } else if score < 0 && bp == 0 {
+        let b_others = board.colors[BLACK] ^ bit(bk_sq);
+        if b_others.count_ones() == 1 && (b_others & (board.piece_bb(BLACK, KNIGHT) | b_bishops)) != 0 {
+            score /= 8;
+        }
+    }
 
     // Endgame mop-up (push lone king to edge + bring friendly king close)
     if mg_phase <= 6 {

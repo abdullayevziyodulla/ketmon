@@ -46,7 +46,11 @@ const GAMES_IDX = args.indexOf('--games');
 const MAX_CONCURRENT_GAMES = GAMES_IDX !== -1 ? Math.max(1, Math.min(4, parseInt(args[GAMES_IDX + 1], 10) || 2)) : 2;
 const CASUAL_MODE = args.includes('--casual');
 
-const MOVE_OVERHEAD_MS = CMD_BULLET ? 420 : 600;
+const MOVE_OVERHEAD_MS = Math.max(
+  100,
+  parseInt(process.env.KETMON_OVERHEAD_MS || '', 10) || (CMD_BULLET ? 420 : 600)
+);
+const ENGINE_HASH_MB = Math.max(16, Math.min(512, parseInt(process.env.KETMON_HASH_MB || '', 10) || 64));
 const ALLOWED_SPEEDS = new Set(['bullet', 'blitz', 'rapid', 'classical']);
 
 if (!TOKEN) {
@@ -215,7 +219,7 @@ function createEngineRunner() {
 
     const send = (cmd) => child.stdin.write(cmd + '\n');
     send('uci');
-    send('setoption name Hash value 64');
+    send(`setoption name Hash value ${ENGINE_HASH_MB}`);
     send('isready');
 
     return {
