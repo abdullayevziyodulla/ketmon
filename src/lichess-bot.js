@@ -70,11 +70,14 @@ const AUTH_HEADERS = {
 };
 
 async function apiFetch(endpoint, options = {}) {
+  const { stream, timeoutMs = 15_000, ...rest } = options;
+  const signal = rest.signal || (!stream ? AbortSignal.timeout(timeoutMs) : undefined);
   const res = await fetch(`${API_BASE}${endpoint}`, {
-    ...options,
+    ...rest,
+    signal,
     headers: {
       ...AUTH_HEADERS,
-      ...(options.headers || {}),
+      ...(rest.headers || {}),
     },
   });
   return res;
@@ -143,7 +146,7 @@ async function probeSyzygyTablebase(fen) {
   }
 }
 
-async function readNdjsonStream(response, onJson, signal) {
+async function readNdjsonStream(response, onJson, signal, idleTimeoutMs = 0) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
@@ -151,7 +154,20 @@ async function readNdjsonStream(response, onJson, signal) {
   try {
     while (true) {
       if (signal?.aborted) break;
-      const { value, done } = await reader.read();
+      let timer;
+      const readPromise = reader.read();
+      const { value, done } = idleTimeoutMs > 0
+        ? await Promise.race([
+            readPromise,
+            new Promise((_, reject) => {
+              timer = setTimeout(() => {
+                reader.cancel().catch(() => {});
+                reject(new Error(`Stream idle timeout (${Math.round(idleTimeoutMs / 1000)}s)`));
+              }, idleTimeoutMs);
+            }),
+          ])
+        : await readPromise;
+      if (timer) clearTimeout(timer);
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       let nl;
@@ -400,7 +416,7 @@ async function runBot() {
     const ac = new AbortController();
 
     try {
-      const res = await apiFetch(`/api/bot/game/stream/${gameId}`, { signal: ac.signal });
+      const res = await apiFetch(`/api/bot/game/stream/${gameId}`, { signal: ac.signal, stream: true });
       if (!res.ok) {
         console.error(`[Game ${gameId}] Stream failed (${res.status})`);
         return;
@@ -517,7 +533,8 @@ async function runBot() {
             await handlePosition(ev);
           }
         },
-        ac.signal
+        ac.signal,
+        120_000
       );
     } catch (err) {
       if (!ac.signal.aborted) {
@@ -609,8 +626,7 @@ async function runBot() {
         const eligible = bots.filter((b) => {
           const id = b.id?.toLowerCase();
           if (!id || id === myId || permanentSkip.has(id)) return false;
-          const last = recentlyChallenged.get(id) || 0;
-          if (now - last < 8 * 60 * 1000) return false;
+          if (now < (recentlyChallenged.get(id) || 0)) return false;
           const r = b.perfs?.[perfKey]?.rating;
           return r && r >= minTarget && r <= maxTarget;
         });
@@ -618,7 +634,7 @@ async function runBot() {
         const fallback = bots.filter((b) => {
           const id = b.id?.toLowerCase();
           if (!id || id === myId || permanentSkip.has(id)) return false;
-          return now - (recentlyChallenged.get(id) || 0) >= 8 * 60 * 1000;
+          return now >= (recentlyChallenged.get(id) || 0);
         });
 
         const initialPool = eligible.length > 0 ? eligible : fallback;
@@ -631,13 +647,19 @@ async function runBot() {
 
         const pick = pool[Math.floor(Math.random() * pool.length)];
         const [limitSec, incSec] = clocks[clockIdx++ % clocks.length];
-        recentlyChallenged.set(pick.id.toLowerCase(), now);
+        recentlyChallenged.set(pick.id.toLowerCase(), now + 10 * 60 * 1000);
         pendingOutgoingChallenge = true;
 
         const pickRating = pick.perfs?.[perfKey]?.rating || '?';
         console.log(`[Matchmake] Trying ${pick.username} (${pickRating} ${perfKey}) — ${limitSec / 60}+${incSec} rated`);
         lastChallengeSentAt = Date.now();
-        const chId = await sendChallenge(pick.username, !CASUAL_MODE, limitSec, incSec);
+        let chId = null;
+        try {
+          chId = await sendChallenge(pick.username, !CASUAL_MODE, limitSec, incSec);
+        } catch (sendErr) {
+          pendingOutgoingChallenge = false;
+          throw sendErr;
+        }
         if (chId === 'RATE_LIMITED') {
           pendingOutgoingChallenge = false;
           consecutive429s++;
@@ -668,54 +690,66 @@ async function runBot() {
     setInterval(tryMatchmake, 15000);
   }
 
-  // Main Lichess event stream loop (with automatic reconnect)
+  // Main Lichess event stream loop (with automatic reconnect + 45s keepalive watchdog)
   console.log('\nListening for Lichess challenges & games... (Press Ctrl+C to stop)');
   while (true) {
+    const streamAc = new AbortController();
     try {
-      const res = await apiFetch('/api/stream/event');
+      const res = await apiFetch('/api/stream/event', { signal: streamAc.signal, stream: true });
       if (!res.ok) {
         throw new Error(`Event stream HTTP ${res.status}`);
       }
-      await readNdjsonStream(res, async (ev) => {
-        if (ev.type === 'challenge') {
-          const c = ev.challenge;
-          if (c.challenger?.id?.toLowerCase() === myId) return; // Ignore our own outgoing challenge echo
+      await readNdjsonStream(
+        res,
+        async (ev) => {
+          if (ev.type === 'challenge') {
+            const c = ev.challenge;
+            if (c.challenger?.id?.toLowerCase() === myId) return; // Ignore our own outgoing challenge echo
 
-          let declineReason = null;
-          if (c.variant?.key !== 'standard') declineReason = 'standard';
-          else if (!ALLOWED_SPEEDS.has(c.speed)) declineReason = 'timeControl';
-          else if (activeGames.size >= MAX_CONCURRENT_GAMES) declineReason = 'later';
+            let declineReason = null;
+            if (c.variant?.key !== 'standard') declineReason = 'standard';
+            else if (!ALLOWED_SPEEDS.has(c.speed)) declineReason = 'timeControl';
+            else if (activeGames.size >= MAX_CONCURRENT_GAMES) declineReason = 'later';
 
-          if (declineReason) {
-            console.log(`[Challenge] Declining ${c.challenger?.name} (${c.variant?.key}/${c.speed}) -> ${declineReason}`);
-            await apiFetch(`/api/challenge/${c.id}/decline`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-              body: new URLSearchParams({ reason: declineReason }),
-            });
-          } else {
-            console.log(`[Challenge] Accepting ${c.challenger?.name} (${c.speed}, ${c.rated ? 'rated' : 'casual'})`);
-            await apiFetch(`/api/challenge/${c.id}/accept`, { method: 'POST' });
-          }
-        } else if (ev.type === 'challengeDeclined' || ev.type === 'challengeCanceled') {
-          const c = ev.challenge;
-          if (ev.type === 'challengeDeclined') {
-            const reason = c?.declineReasonKey || c?.declineReason || 'no reason';
-            const targetId = c?.destUser?.id?.toLowerCase();
-            if (targetId && (reason === 'nobot' || reason === 'casual' || reason === 'onlybot')) {
-              permanentSkip.add(targetId);
+            if (declineReason) {
+              console.log(`[Challenge] Declining ${c.challenger?.name} (${c.variant?.key}/${c.speed}) -> ${declineReason}`);
+              await apiFetch(`/api/challenge/${c.id}/decline`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: new URLSearchParams({ reason: declineReason }),
+              });
+            } else {
+              console.log(`[Challenge] Accepting ${c.challenger?.name} (${c.speed}, ${c.rated ? 'rated' : 'casual'})`);
+              await apiFetch(`/api/challenge/${c.id}/accept`, { method: 'POST' });
             }
-            console.log(
-              `[Matchmake] ${c?.destUser?.name || 'Opponent'} declined (${reason})`
-            );
+          } else if (ev.type === 'challengeDeclined' || ev.type === 'challengeCanceled') {
+            const c = ev.challenge;
+            if (ev.type === 'challengeDeclined') {
+              const reason = c?.declineReasonKey || c?.declineReason || 'no reason';
+              const targetId = c?.destUser?.id?.toLowerCase();
+              if (targetId) {
+                if (reason === 'nobot' || reason === 'casual' || reason === 'onlybot') {
+                  permanentSkip.add(targetId);
+                } else {
+                  // Skip bots that decline Blitz/timeControl/generic for 45 min so we never burn Lichess quota
+                  recentlyChallenged.set(targetId, Date.now() + 45 * 60 * 1000);
+                }
+              }
+              console.log(
+                `[Matchmake] ${c?.destUser?.name || 'Opponent'} declined (${reason})`
+              );
+            }
+            pendingOutgoingChallenge = false;
+          } else if (ev.type === 'gameStart') {
+            const gameId = ev.game?.gameId || ev.game?.id;
+            if (gameId) playGame(gameId);
           }
-          pendingOutgoingChallenge = false;
-        } else if (ev.type === 'gameStart') {
-          const gameId = ev.game?.gameId || ev.game?.id;
-          if (gameId) playGame(gameId);
-        }
-      });
+        },
+        streamAc.signal,
+        45_000
+      );
     } catch (err) {
+      streamAc.abort();
       console.error('[Event Stream] Disconnected:', err.message, '— reconnecting in 5s...');
     }
     await new Promise((r) => setTimeout(r, 5000));
