@@ -1,18 +1,32 @@
-// Pure-Rust Incremental Perspective NNUE Inference: (768 -> 256)x2 -> 1 with SCReLU & int16 quantization.
-// Zero external crates; 32-byte aligned accumulators for LLVM SSE2/AVX2 auto-vectorization.
+// Pure-Rust Incremental Perspective NNUE Inference:
+// Supports both Gen 1 (`KTNNUE01`: (768 -> 256)x2 -> 1) and Gen 2 (`KTNNUE02`: (768 -> 384/512)x2 -> 8 output buckets)
+// with SCReLU activation, int16 quantization, and 32-byte aligned accumulators for LLVM SSE2/AVX2 auto-vectorization.
 use std::sync::OnceLock;
 
 use crate::board::Board;
 use crate::types::*;
 
 pub const INPUT_SIZE: usize = 768;
+
+#[cfg(nnue_h512)]
+pub const HIDDEN_SIZE: usize = 512;
+#[cfg(all(not(nnue_h512), nnue_h384))]
+pub const HIDDEN_SIZE: usize = 384;
+#[cfg(not(any(nnue_h512, nnue_h384)))]
 pub const HIDDEN_SIZE: usize = 256;
+
+#[cfg(nnue_b8)]
+pub const OUTPUT_BUCKETS: usize = 8;
+#[cfg(not(nnue_b8))]
+pub const OUTPUT_BUCKETS: usize = 1;
+
 pub const QA: i32 = 255;
 pub const QB: i32 = 256;
-pub const EVAL_SCALE: i32 = 400;
+pub const EVAL_SCALE: i32 = 220;
 const HEADER_SIZE: usize = 32;
-const EXPECTED_FILE_BYTES: usize =
-    HEADER_SIZE + (INPUT_SIZE * HIDDEN_SIZE + HIDDEN_SIZE + HIDDEN_SIZE * 2) * 2 + 4;
+const EXPECTED_FILE_BYTES: usize = HEADER_SIZE
+    + (INPUT_SIZE * HIDDEN_SIZE + HIDDEN_SIZE + OUTPUT_BUCKETS * HIDDEN_SIZE * 2) * 2
+    + OUTPUT_BUCKETS * 4;
 
 #[repr(C, align(32))]
 #[derive(Clone, Copy)]
@@ -32,8 +46,8 @@ impl Default for Accumulator {
 pub struct Network {
     pub ft_weights: [[i16; HIDDEN_SIZE]; INPUT_SIZE],
     pub ft_bias: [i16; HIDDEN_SIZE],
-    pub out_weights: [i16; HIDDEN_SIZE * 2],
-    pub out_bias: i32,
+    pub out_weights: [[i16; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS],
+    pub out_bias: [i32; OUTPUT_BUCKETS],
     pub eval_scale: i32,
 }
 
@@ -42,23 +56,32 @@ impl Network {
         assert_eq!(
             bytes.len(),
             EXPECTED_FILE_BYTES,
-            "Invalid ketmon.nnue size: got {} expected {}",
+            "Invalid ketmon.nnue size: got {} expected {} (hidden={}, buckets={})",
             bytes.len(),
-            EXPECTED_FILE_BYTES
+            EXPECTED_FILE_BYTES,
+            HIDDEN_SIZE,
+            OUTPUT_BUCKETS
         );
-        assert_eq!(&bytes[0..8], b"KTNNUE01", "Invalid ketmon.nnue magic header");
+        let magic = &bytes[0..8];
+        assert!(
+            magic == b"KTNNUE01" || magic == b"KTNNUE02",
+            "Invalid ketmon.nnue magic header"
+        );
 
         let eval_scale = i32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
 
         let read_i16 = |off: usize| -> i16 {
             i16::from_le_bytes([bytes[off], bytes[off + 1]])
         };
+        let read_i32 = |off: usize| -> i32 {
+            i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+        };
 
         let mut net = Network {
             ft_weights: [[0i16; HIDDEN_SIZE]; INPUT_SIZE],
             ft_bias: [0i16; HIDDEN_SIZE],
-            out_weights: [0i16; HIDDEN_SIZE * 2],
-            out_bias: 0,
+            out_weights: [[0i16; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS],
+            out_bias: [0i32; OUTPUT_BUCKETS],
             eval_scale: if eval_scale > 0 { eval_scale } else { EVAL_SCALE },
         };
 
@@ -73,11 +96,16 @@ impl Network {
             net.ft_bias[h] = read_i16(off);
             off += 2;
         }
-        for h in 0..(HIDDEN_SIZE * 2) {
-            net.out_weights[h] = read_i16(off);
-            off += 2;
+        for b in 0..OUTPUT_BUCKETS {
+            for h in 0..(HIDDEN_SIZE * 2) {
+                net.out_weights[b][h] = read_i16(off);
+                off += 2;
+            }
         }
-        net.out_bias = i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+        for b in 0..OUTPUT_BUCKETS {
+            net.out_bias[b] = read_i32(off);
+            off += 4;
+        }
         net
     }
 }
@@ -112,6 +140,22 @@ pub fn is_enabled() -> bool {
     #[cfg(not(has_nnue))]
     {
         false
+    }
+}
+
+/// Output material bucket in `0..OUTPUT_BUCKETS`:
+///   `piece_count` in `2..=32` -> `(piece_count - 2) / 4` (8 buckets: endgame 0 -> opening 7).
+#[inline(always)]
+pub const fn output_bucket(piece_count: usize) -> usize {
+    if OUTPUT_BUCKETS == 1 {
+        0
+    } else {
+        let b = piece_count.saturating_sub(2) / 4;
+        if b >= OUTPUT_BUCKETS {
+            OUTPUT_BUCKETS - 1
+        } else {
+            b
+        }
     }
 }
 
@@ -271,19 +315,20 @@ pub fn copy_castle(
 /// Processes 32-element blocks in pure 32-bit integer SIMD (`32 * 255^2 * 511 = 1.06B < i32::MAX`)
 /// and widens only once per 32 elements into `i64` for zero overflow risk at QB=256 precision.
 #[inline]
-pub fn evaluate_acc(acc: &Accumulator, stm: usize) -> i32 {
+pub fn evaluate_acc(acc: &Accumulator, stm: usize, piece_count: usize) -> i32 {
     let Some(net) = network() else {
         return 0;
     };
-    evaluate_acc_with(net, acc, stm)
+    evaluate_acc_with(net, acc, stm, piece_count)
 }
 
 #[inline]
-pub fn evaluate_acc_with(net: &Network, acc: &Accumulator, stm: usize) -> i32 {
+pub fn evaluate_acc_with(net: &Network, acc: &Accumulator, stm: usize, piece_count: usize) -> i32 {
+    let bucket = output_bucket(piece_count);
     let us = &acc.sides[stm];
     let them = &acc.sides[stm ^ 1];
-    let w_us = &net.out_weights[0..HIDDEN_SIZE];
-    let w_them = &net.out_weights[HIDDEN_SIZE..HIDDEN_SIZE * 2];
+    let w_us = &net.out_weights[bucket][0..HIDDEN_SIZE];
+    let w_them = &net.out_weights[bucket][HIDDEN_SIZE..HIDDEN_SIZE * 2];
 
     let mut total: i64 = 0;
     for chunk in 0..(HIDDEN_SIZE / 32) {
@@ -300,6 +345,6 @@ pub fn evaluate_acc_with(net: &Network, acc: &Accumulator, stm: usize) -> i32 {
         total += (s_us as i64) + (s_them as i64);
     }
 
-    let out = total / (QA as i64) + (net.out_bias as i64);
+    let out = total / (QA as i64) + (net.out_bias[bucket] as i64);
     ((out * (net.eval_scale as i64)) / ((QA * QB) as i64)) as i32
 }

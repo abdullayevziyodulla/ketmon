@@ -371,8 +371,8 @@ mod tests {
         let mut net = Box::new(nnue::Network {
             ft_weights: [[0i16; nnue::HIDDEN_SIZE]; nnue::INPUT_SIZE],
             ft_bias: [12i16; nnue::HIDDEN_SIZE],
-            out_weights: [0i16; nnue::HIDDEN_SIZE * 2],
-            out_bias: 7,
+            out_weights: [[0i16; nnue::HIDDEN_SIZE * 2]; nnue::OUTPUT_BUCKETS],
+            out_bias: [7i32; nnue::OUTPUT_BUCKETS],
             eval_scale: nnue::EVAL_SCALE,
         });
         for f in 0..nnue::INPUT_SIZE {
@@ -380,8 +380,10 @@ mod tests {
                 net.ft_weights[f][h] = (((f * 31 + h * 17) % 101) as i16) - 50;
             }
         }
-        for h in 0..(nnue::HIDDEN_SIZE * 2) {
-            net.out_weights[h] = (((h * 13) % 81) as i16) - 40;
+        for b in 0..nnue::OUTPUT_BUCKETS {
+            for h in 0..(nnue::HIDDEN_SIZE * 2) {
+                net.out_weights[b][h] = (((h * 13 + b * 7) % 81) as i16) - 40;
+            }
         }
 
         let mut bw = Board::new();
@@ -397,8 +399,8 @@ mod tests {
         nnue::refresh_with(&net, &bb, &mut acc_b);
 
         assert_eq!(
-            nnue::evaluate_acc_with(&net, &acc_w, types::WHITE),
-            nnue::evaluate_acc_with(&net, &acc_b, types::BLACK)
+            nnue::evaluate_acc_with(&net, &acc_w, types::WHITE, bw.occ().count_ones() as usize),
+            nnue::evaluate_acc_with(&net, &acc_b, types::BLACK, bb.occ().count_ones() as usize)
         );
 
         // When embedded ketmon.nnue is present, verify incremental accumulator matches full refresh across plies

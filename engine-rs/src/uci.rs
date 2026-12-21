@@ -11,7 +11,9 @@ use crate::movegen::perft;
 use crate::search::{SearchOptions, Searcher};
 use crate::types::{INF, START_FEN};
 
-#[cfg(has_nnue)]
+#[cfg(all(has_nnue, nnue_b8))]
+pub const ENGINE_NAME: &str = "Ketmon 3.1 NNUE Gen2";
+#[cfg(all(has_nnue, not(nnue_b8)))]
 pub const ENGINE_NAME: &str = "Ketmon 3.0 NNUE";
 #[cfg(not(has_nnue))]
 pub const ENGINE_NAME: &str = "Ketmon 2.2";

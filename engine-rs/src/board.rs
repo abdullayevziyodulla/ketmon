@@ -570,7 +570,11 @@ impl Board {
     #[cfg(has_nnue)]
     #[inline(always)]
     pub fn evaluate_nnue(&self) -> i32 {
-        crate::nnue::evaluate_acc(&self.nnue_stack[self.nnue_ply], self.side)
+        crate::nnue::evaluate_acc(
+            &self.nnue_stack[self.nnue_ply],
+            self.side,
+            self.occ().count_ones() as usize,
+        )
     }
 
     pub fn unmake_move(&mut self) {
