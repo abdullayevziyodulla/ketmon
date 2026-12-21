@@ -367,14 +367,16 @@ mod tests {
 
     #[test]
     fn test_nnue_feature_symmetry_and_incremental() {
-        // Verify NNUE perspective symmetry on a synthetic deterministic network
-        let mut net = Box::new(nnue::Network {
-            ft_weights: [[0i16; nnue::HIDDEN_SIZE]; nnue::INPUT_SIZE],
-            ft_bias: [12i16; nnue::HIDDEN_SIZE],
-            out_weights: [[0i16; nnue::HIDDEN_SIZE * 2]; nnue::OUTPUT_BUCKETS],
-            out_bias: [7i32; nnue::OUTPUT_BUCKETS],
-            eval_scale: nnue::EVAL_SCALE,
-        });
+        // Heap-allocate synthetic deterministic network (avoids stack overflow on large KTNNUE03)
+        let mut net: Box<nnue::Network> = unsafe {
+            let layout = std::alloc::Layout::new::<nnue::Network>();
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut nnue::Network;
+            assert!(!ptr.is_null());
+            Box::from_raw(ptr)
+        };
+        net.ft_bias = [12i16; nnue::HIDDEN_SIZE];
+        net.out_bias = [7i32; nnue::OUTPUT_BUCKETS];
+        net.eval_scale = nnue::EVAL_SCALE;
         for f in 0..nnue::INPUT_SIZE {
             for h in 0..nnue::HIDDEN_SIZE {
                 net.ft_weights[f][h] = (((f * 31 + h * 17) % 101) as i16) - 50;
@@ -406,7 +408,7 @@ mod tests {
         assert_eq!(eval_w, scalar_w, "SIMD eval diverged from scalar (W)");
         assert_eq!(eval_b, scalar_b, "SIMD eval diverged from scalar (B)");
 
-        // When embedded ketmon.nnue is present, verify lazy incremental accumulator + SIMD matches full refresh + scalar
+        // When embedded ketmon.nnue is present, verify lazy incremental + Finny + SIMD across 2 plies (incl. castling/king moves)
         #[cfg(has_nnue)]
         {
             let embedded = nnue::network().unwrap();
@@ -424,6 +426,22 @@ mod tests {
                     assert_eq!(b.nnue_stack[b.nnue_ply].sides, fresh.sides, "NNUE mismatch after {}", m.to_uci());
                     let scalar_sc = nnue::evaluate_acc_scalar(embedded, &fresh, b.side, b.occ().count_ones() as usize);
                     assert_eq!(simd_sc, scalar_sc, "SIMD vs scalar mismatch after {}", m.to_uci());
+
+                    // Also test a 2-ply deep king/castle response (exercises Finny cache reuse!)
+                    let mut list2 = movegen::MoveList::new();
+                    movegen::generate_moves(&b, &mut list2, false);
+                    for j in 0..list2.len.min(6) {
+                        let m2 = list2.get_move(j);
+                        if b.make_move(m2) {
+                            let simd_sc2 = b.evaluate_nnue();
+                            let mut fresh2 = nnue::Accumulator::default();
+                            nnue::refresh(&b, &mut fresh2);
+                            assert_eq!(b.nnue_stack[b.nnue_ply].sides, fresh2.sides, "NNUE 2-ply mismatch after {} {}", m.to_uci(), m2.to_uci());
+                            let scalar_sc2 = nnue::evaluate_acc_scalar(embedded, &fresh2, b.side, b.occ().count_ones() as usize);
+                            assert_eq!(simd_sc2, scalar_sc2);
+                            b.unmake_move();
+                        }
+                    }
                     b.unmake_move();
                 }
             }

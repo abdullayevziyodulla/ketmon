@@ -56,6 +56,8 @@ pub struct Board {
     #[cfg(has_nnue)]
     pub nnue_dirty: Vec<crate::nnue::DirtyOp>,
     #[cfg(has_nnue)]
+    pub nnue_finny: Box<crate::nnue::FinnyTable>,
+    #[cfg(has_nnue)]
     pub nnue_ply: usize,
 }
 
@@ -88,6 +90,8 @@ impl Board {
             nnue_stack: vec![crate::nnue::Accumulator::default(); MAX_PLY + 128],
             #[cfg(has_nnue)]
             nnue_dirty: vec![crate::nnue::DirtyOp::clean(); MAX_PLY + 128],
+            #[cfg(has_nnue)]
+            nnue_finny: Box::new(crate::nnue::FinnyTable::default()),
             #[cfg(has_nnue)]
             nnue_ply: 0,
         }
@@ -279,6 +283,7 @@ impl Board {
         #[cfg(has_nnue)]
         {
             self.nnue_ply = 0;
+            self.nnue_finny.clear();
             let mut acc = crate::nnue::Accumulator::default();
             crate::nnue::refresh(self, &mut acc);
             self.nnue_stack[0] = acc;
@@ -517,17 +522,19 @@ impl Board {
                 self.nnue_stack.resize(next_ply + 64, crate::nnue::Accumulator::default());
                 self.nnue_dirty.resize(next_ply + 64, crate::nnue::DirtyOp::clean());
             }
-            let op = match flag {
+            let ksq = [self.king_sq(WHITE) as u8, self.king_sq(BLACK) as u8];
+            let mut op = match flag {
                 FLAG_QUIET | FLAG_DOUBLE_PAWN => {
-                    crate::nnue::DirtyOp::sub_add(us, moved, from, moved, to)
+                    crate::nnue::DirtyOp::sub_add(ksq, us, moved, from, moved, to)
                 }
                 FLAG_CASTLE_KING => {
-                    crate::nnue::DirtyOp::castle(us, from, to, from + 3, from + 1)
+                    crate::nnue::DirtyOp::castle(ksq, us, from, to, from + 3, from + 1)
                 }
                 FLAG_CASTLE_QUEEN => {
-                    crate::nnue::DirtyOp::castle(us, from, to, from - 4, from - 1)
+                    crate::nnue::DirtyOp::castle(ksq, us, from, to, from - 4, from - 1)
                 }
                 FLAG_CAPTURE => crate::nnue::DirtyOp::sub_sub_add(
+                    ksq,
                     us,
                     moved,
                     from,
@@ -539,11 +546,12 @@ impl Board {
                 ),
                 FLAG_EN_PASSANT => {
                     let cap_sq = if us == WHITE { to - 8 } else { to + 8 };
-                    crate::nnue::DirtyOp::sub_sub_add(us, PAWN, from, PAWN, to, them, PAWN, cap_sq)
+                    crate::nnue::DirtyOp::sub_sub_add(ksq, us, PAWN, from, PAWN, to, them, PAWN, cap_sq)
                 }
                 _ => {
                     if captured != NO_PIECE {
                         crate::nnue::DirtyOp::sub_sub_add(
+                            ksq,
                             us,
                             PAWN,
                             from,
@@ -554,10 +562,28 @@ impl Board {
                             to,
                         )
                     } else {
-                        crate::nnue::DirtyOp::sub_add(us, PAWN, from, mv.promo_piece(), to)
+                        crate::nnue::DirtyOp::sub_add(ksq, us, PAWN, from, mv.promo_piece(), to)
                     }
                 }
             };
+
+            // If our king crossed a King-Bucket or Horizontal-Mirror boundary, refresh ONLY our
+            // perspective right now via Finny Table (<3% of moves, zero heap alloc); opponent stays lazy!
+            if moved == KING && crate::nnue::needs_king_refresh(us, from, to) {
+                if let Some(net) = crate::nnue::network() {
+                    crate::nnue::finny_refresh_side(
+                        net,
+                        &self.pieces,
+                        &self.colors,
+                        ksq[us] as usize,
+                        &mut self.nnue_finny,
+                        &mut self.nnue_stack[next_ply].sides[us],
+                        us,
+                    );
+                    op.dirty[us] = 0;
+                }
+            }
+
             self.nnue_dirty[next_ply] = op;
             self.nnue_ply = next_ply;
         }
@@ -569,21 +595,26 @@ impl Board {
     #[inline]
     pub fn ensure_nnue_clean(&mut self) {
         let cur = self.nnue_ply;
-        if self.nnue_dirty[cur].kind == 0 {
+        if self.nnue_dirty[cur].dirty[WHITE] == 0 && self.nnue_dirty[cur].dirty[BLACK] == 0 {
             return;
         }
         let Some(net) = crate::nnue::network() else {
             return;
         };
-        let mut clean = cur;
-        while clean > 0 && self.nnue_dirty[clean].kind != 0 {
-            clean -= 1;
-        }
-        for ply in (clean + 1)..=cur {
-            let op = self.nnue_dirty[ply];
-            let (left, right) = self.nnue_stack.split_at_mut(ply);
-            crate::nnue::apply_dirty(net, &left[ply - 1], &mut right[0], op);
-            self.nnue_dirty[ply].kind = 0;
+        for p in 0..2 {
+            if self.nnue_dirty[cur].dirty[p] == 0 {
+                continue;
+            }
+            let mut clean = cur;
+            while clean > 0 && self.nnue_dirty[clean].dirty[p] != 0 {
+                clean -= 1;
+            }
+            for ply in (clean + 1)..=cur {
+                let op = self.nnue_dirty[ply];
+                let (left, right) = self.nnue_stack.split_at_mut(ply);
+                crate::nnue::apply_dirty_side(net, &left[ply - 1].sides[p], &mut right[0].sides[p], op, p);
+                self.nnue_dirty[ply].dirty[p] = 0;
+            }
         }
     }
 

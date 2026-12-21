@@ -534,7 +534,7 @@ async function runBot() {
         // ignore transient refresh failure
       }
       if (tryMatchmake && activeGames.size < MAX_CONCURRENT_GAMES) {
-        setTimeout(tryMatchmake, 2000);
+        setTimeout(tryMatchmake, 20000);
       }
     }
   }
@@ -588,12 +588,14 @@ async function runBot() {
     let rateLimitUntil = 0;
     let lastChallengeSentAt = 0;
     let consecutive429s = 0;
-    const MIN_CHALLENGE_GAP_MS = 45_000; // Lichess-polite: >= 45s between outgoing challenges
+    let matchmakingInFlight = false;
+    const MIN_CHALLENGE_GAP_MS = 75_000; // Lichess-polite: >= 75s between outgoing challenges (avoids 429 lockouts)
 
     tryMatchmake = async () => {
-      if (activeGames.size >= MAX_CONCURRENT_GAMES || pendingOutgoingChallenge) return;
+      if (matchmakingInFlight || activeGames.size >= MAX_CONCURRENT_GAMES || pendingOutgoingChallenge) return;
       const nowCheck = Date.now();
       if (nowCheck < rateLimitUntil || nowCheck - lastChallengeSentAt < MIN_CHALLENGE_GAP_MS) return;
+      matchmakingInFlight = true;
       try {
         const bots = await fetchOnlineBots(180);
         const myPerf = account.perfs?.[perfKey];
@@ -659,10 +661,11 @@ async function runBot() {
         }
       } catch (err) {
         console.error('[Matchmake] Error:', err.message);
+      } finally {
+        matchmakingInFlight = false;
       }
     };
-    setTimeout(tryMatchmake, 10000);
-    setInterval(tryMatchmake, 10000);
+    setInterval(tryMatchmake, 15000);
   }
 
   // Main Lichess event stream loop (with automatic reconnect)

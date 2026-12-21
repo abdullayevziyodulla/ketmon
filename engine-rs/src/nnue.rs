@@ -1,19 +1,32 @@
 // Pure-Rust Incremental Perspective NNUE Inference with Runtime-Dispatched AVX2/SSE2 SIMD:
-// Supports Gen 1 (`KTNNUE01`: (768 -> 256)x2 -> 1) and Gen 2 (`KTNNUE02`: (768 -> 384/512)x2 -> 8 output buckets)
-// with exact bit-for-bit SCReLU SIMD evaluation, lazy accumulator updates, and 32-byte aligned buffers.
+// Supports:
+//   - Gen 1 (`KTNNUE01`): (768 -> 256)x2 -> 1
+//   - Gen 2 (`KTNNUE02`): (768 -> 384/512)x2 -> 8 output buckets
+//   - Gen 3 (`KTNNUE03`): (768x8 King Buckets w/ Horizontal Mirroring -> 512/768/1024)x2 -> 8 output buckets + Finny Table
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 use crate::board::Board;
 use crate::types::*;
 
-pub const INPUT_SIZE: usize = 768;
+pub const BASE_INPUT_SIZE: usize = 768;
 
-#[cfg(nnue_h512)]
+#[cfg(nnue_kb8)]
+pub const KING_BUCKETS: usize = 8;
+#[cfg(not(nnue_kb8))]
+pub const KING_BUCKETS: usize = 1;
+
+pub const INPUT_SIZE: usize = BASE_INPUT_SIZE * KING_BUCKETS;
+
+#[cfg(nnue_h1024)]
+pub const HIDDEN_SIZE: usize = 1024;
+#[cfg(all(not(nnue_h1024), nnue_h768))]
+pub const HIDDEN_SIZE: usize = 768;
+#[cfg(all(not(any(nnue_h1024, nnue_h768)), nnue_h512))]
 pub const HIDDEN_SIZE: usize = 512;
-#[cfg(all(not(nnue_h512), nnue_h384))]
+#[cfg(all(not(any(nnue_h1024, nnue_h768, nnue_h512)), nnue_h384))]
 pub const HIDDEN_SIZE: usize = 384;
-#[cfg(not(any(nnue_h512, nnue_h384)))]
+#[cfg(not(any(nnue_h1024, nnue_h768, nnue_h512, nnue_h384)))]
 pub const HIDDEN_SIZE: usize = 256;
 
 #[cfg(nnue_b8)]
@@ -28,6 +41,21 @@ const HEADER_SIZE: usize = 32;
 const EXPECTED_FILE_BYTES: usize = HEADER_SIZE
     + (INPUT_SIZE * HIDDEN_SIZE + HIDDEN_SIZE + OUTPUT_BUCKETS * HIDDEN_SIZE * 2) * 2
     + OUTPUT_BUCKETS * 4;
+
+/// 8 horizontally-symmetric King Buckets (indexed by perspective-relative king square `0..63`):
+///   0: castled corner (a1/b1/g1/h1)   1: c1/f1   2: uncastled center (d1/e1)
+///   3: rank-2 wing (a2/b2/g2/h2)      4: rank-2 center (c2..f2)
+///   5: ranks 3-4   6: ranks 5-6       7: ranks 7-8
+pub const KING_BUCKET_MAP: [usize; 64] = [
+    0, 0, 1, 2, 2, 1, 0, 0,
+    3, 3, 4, 4, 4, 4, 3, 3,
+    5, 5, 5, 5, 5, 5, 5, 5,
+    5, 5, 5, 5, 5, 5, 5, 5,
+    6, 6, 6, 6, 6, 6, 6, 6,
+    6, 6, 6, 6, 6, 6, 6, 6,
+    7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7,
+];
 
 // Cached CPU feature flag: 0 = uninit, 1 = no AVX2, 2 = AVX2 supported
 static AVX2_FLAG: AtomicU8 = AtomicU8::new(0);
@@ -50,10 +78,36 @@ pub fn has_avx2() -> bool {
     }
 }
 
-/// Compact 12-byte deferred accumulator delta for lazy NNUE updates.
+/// Returns `(king_bucket, mirror_xor)` where `mirror_xor` is `7` when perspective king is on files e..h, else `0`.
+#[inline(always)]
+pub const fn king_bucket_and_mirror(perspective: usize, ksq: usize) -> (usize, usize) {
+    if KING_BUCKETS == 1 {
+        (0, 0)
+    } else {
+        let rel_k = if perspective == WHITE { ksq } else { ksq ^ 56 };
+        let mirror_xor = if (rel_k & 7) >= 4 { 7 } else { 0 };
+        let bucket = KING_BUCKET_MAP[rel_k];
+        (bucket, mirror_xor)
+    }
+}
+
+/// Returns true if moving a king of `perspective` from `from` to `to` crosses a bucket or horizontal-mirror boundary.
+#[inline(always)]
+pub const fn needs_king_refresh(perspective: usize, from: usize, to: usize) -> bool {
+    if KING_BUCKETS == 1 {
+        false
+    } else {
+        let (b1, m1) = king_bucket_and_mirror(perspective, from);
+        let (b2, m2) = king_bucket_and_mirror(perspective, to);
+        b1 != b2 || m1 != m2
+    }
+}
+
+/// Compact deferred accumulator delta for per-perspective lazy NNUE updates.
 #[derive(Copy, Clone, Default)]
 pub struct DirtyOp {
-    pub kind: u8, // 0 = clean, 1 = sub_add, 2 = sub_sub_add, 3 = castle
+    pub dirty: [u8; 2], // per perspective: 0 = clean, 1 = sub_add, 2 = sub_sub_add, 3 = castle
+    pub ksq: [u8; 2],   // king squares after the move (for bucket + mirror lookup during lazy apply)
     pub us: u8,
     pub moved_piece: u8,
     pub from: u8,
@@ -70,7 +124,8 @@ impl DirtyOp {
     #[inline(always)]
     pub const fn clean() -> Self {
         DirtyOp {
-            kind: 0,
+            dirty: [0, 0],
+            ksq: [0, 0],
             us: 0,
             moved_piece: 0,
             from: 0,
@@ -85,9 +140,17 @@ impl DirtyOp {
     }
 
     #[inline(always)]
-    pub const fn sub_add(us: usize, moved_piece: usize, from: usize, to_piece: usize, to: usize) -> Self {
+    pub const fn sub_add(
+        ksq: [u8; 2],
+        us: usize,
+        moved_piece: usize,
+        from: usize,
+        to_piece: usize,
+        to: usize,
+    ) -> Self {
         DirtyOp {
-            kind: 1,
+            dirty: [1, 1],
+            ksq,
             us: us as u8,
             moved_piece: moved_piece as u8,
             from: from as u8,
@@ -103,6 +166,7 @@ impl DirtyOp {
 
     #[inline(always)]
     pub const fn sub_sub_add(
+        ksq: [u8; 2],
         us: usize,
         moved_piece: usize,
         from: usize,
@@ -113,7 +177,8 @@ impl DirtyOp {
         cap_sq: usize,
     ) -> Self {
         DirtyOp {
-            kind: 2,
+            dirty: [2, 2],
+            ksq,
             us: us as u8,
             moved_piece: moved_piece as u8,
             from: from as u8,
@@ -128,9 +193,17 @@ impl DirtyOp {
     }
 
     #[inline(always)]
-    pub const fn castle(us: usize, k_from: usize, k_to: usize, r_from: usize, r_to: usize) -> Self {
+    pub const fn castle(
+        ksq: [u8; 2],
+        us: usize,
+        k_from: usize,
+        k_to: usize,
+        r_from: usize,
+        r_to: usize,
+    ) -> Self {
         DirtyOp {
-            kind: 3,
+            dirty: [3, 3],
+            ksq,
             us: us as u8,
             moved_piece: KING as u8,
             from: k_from as u8,
@@ -159,6 +232,52 @@ impl Default for Accumulator {
     }
 }
 
+/// Finny Table entry: caches a `(perspective, mirror_half, king_bucket)` accumulator and its exact bitboard snapshot
+/// so king bucket/mirror refreshes only apply the few changed pieces instead of all 20-32 pieces.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct FinnyEntry {
+    pub acc: [i16; HIDDEN_SIZE],
+    pub bb: [[u64; 6]; 2],
+    pub valid: bool,
+}
+
+impl Default for FinnyEntry {
+    fn default() -> Self {
+        FinnyEntry {
+            acc: [0i16; HIDDEN_SIZE],
+            bb: [[0u64; 6]; 2],
+            valid: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct FinnyTable {
+    // [perspective 0..2][mirror 0..2][king_bucket 0..KING_BUCKETS]
+    pub entries: [[[FinnyEntry; KING_BUCKETS]; 2]; 2],
+}
+
+impl Default for FinnyTable {
+    fn default() -> Self {
+        FinnyTable {
+            entries: [[[FinnyEntry::default(); KING_BUCKETS]; 2]; 2],
+        }
+    }
+}
+
+impl FinnyTable {
+    pub fn clear(&mut self) {
+        for p in 0..2 {
+            for m in 0..2 {
+                for b in 0..KING_BUCKETS {
+                    self.entries[p][m][b].valid = false;
+                }
+            }
+        }
+    }
+}
+
 #[repr(C, align(32))]
 pub struct Network {
     pub ft_weights: [[i16; HIDDEN_SIZE]; INPUT_SIZE],
@@ -169,19 +288,20 @@ pub struct Network {
 }
 
 impl Network {
-    pub fn from_bytes(bytes: &[u8]) -> Self {
+    pub fn from_bytes(bytes: &[u8]) -> Box<Self> {
         assert_eq!(
             bytes.len(),
             EXPECTED_FILE_BYTES,
-            "Invalid ketmon.nnue size: got {} expected {} (hidden={}, buckets={})",
+            "Invalid ketmon.nnue size: got {} expected {} (hidden={}, buckets={}, kbuckets={})",
             bytes.len(),
             EXPECTED_FILE_BYTES,
             HIDDEN_SIZE,
-            OUTPUT_BUCKETS
+            OUTPUT_BUCKETS,
+            KING_BUCKETS
         );
         let magic = &bytes[0..8];
         assert!(
-            magic == b"KTNNUE01" || magic == b"KTNNUE02",
+            magic == b"KTNNUE01" || magic == b"KTNNUE02" || magic == b"KTNNUE03",
             "Invalid ketmon.nnue magic header"
         );
 
@@ -194,13 +314,16 @@ impl Network {
             i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
         };
 
-        let mut net = Network {
-            ft_weights: [[0i16; HIDDEN_SIZE]; INPUT_SIZE],
-            ft_bias: [0i16; HIDDEN_SIZE],
-            out_weights: [[0i16; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS],
-            out_bias: [0i32; OUTPUT_BUCKETS],
-            eval_scale: if eval_scale > 0 { eval_scale } else { EVAL_SCALE },
+        // Heap-allocate directly to avoid overflowing stack on large KTNNUE03 networks (~9.4 MB)
+        let mut net: Box<Network> = unsafe {
+            let layout = std::alloc::Layout::new::<Network>();
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut Network;
+            if ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            Box::from_raw(ptr)
         };
+        net.eval_scale = if eval_scale > 0 { eval_scale } else { EVAL_SCALE };
 
         let mut off = HEADER_SIZE;
         for f in 0..INPUT_SIZE {
@@ -239,7 +362,7 @@ pub fn network() -> Option<&'static Network> {
             #[cfg(has_nnue)]
             {
                 let _ = has_avx2();
-                Some(Box::new(Network::from_bytes(RAW_NNUE)))
+                Some(Network::from_bytes(RAW_NNUE))
             }
             #[cfg(not(has_nnue))]
             {
@@ -277,13 +400,20 @@ pub const fn output_bucket(piece_count: usize) -> usize {
     }
 }
 
-/// Perspective feature index in `0..768`:
-///   `rel_color * 384 + piece * 64 + rel_sq`
+/// Perspective feature index in `0..INPUT_SIZE`:
+///   `king_bucket * 768 + rel_color * 384 + piece * 64 + (rel_sq ^ mirror_xor)`
 #[inline(always)]
-pub const fn feature_idx(perspective: usize, piece_color: usize, piece: usize, sq: usize) -> usize {
+pub const fn feature_idx(
+    perspective: usize,
+    ksq: usize,
+    piece_color: usize,
+    piece: usize,
+    sq: usize,
+) -> usize {
+    let (bucket, mirror_xor) = king_bucket_and_mirror(perspective, ksq);
     let rel_color = if perspective == piece_color { 0 } else { 1 };
-    let rel_sq = if perspective == WHITE { sq } else { sq ^ 56 };
-    rel_color * 384 + piece * 64 + rel_sq
+    let rel_sq = (if perspective == WHITE { sq } else { sq ^ 56 }) ^ mirror_xor;
+    bucket * BASE_INPUT_SIZE + rel_color * 384 + piece * 64 + rel_sq
 }
 
 // ================================
@@ -308,6 +438,23 @@ mod simd_x86 {
             let v1 = _mm256_loadu_si256(dp.add(i + 16) as *const __m256i);
             let a1 = _mm256_loadu_si256(ap.add(i + 16) as *const __m256i);
             _mm256_storeu_si256(dp.add(i + 16) as *mut __m256i, _mm256_add_epi16(v1, a1));
+            i += 32;
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn sub_inplace_avx2(dst: &mut [i16; HIDDEN_SIZE], sub: &[i16; HIDDEN_SIZE]) {
+        let dp = dst.as_mut_ptr();
+        let sp = sub.as_ptr();
+        let mut i = 0;
+        while i < HIDDEN_SIZE {
+            let v0 = _mm256_loadu_si256(dp.add(i) as *const __m256i);
+            let s0 = _mm256_loadu_si256(sp.add(i) as *const __m256i);
+            _mm256_storeu_si256(dp.add(i) as *mut __m256i, _mm256_sub_epi16(v0, s0));
+
+            let v1 = _mm256_loadu_si256(dp.add(i + 16) as *const __m256i);
+            let s1 = _mm256_loadu_si256(sp.add(i + 16) as *const __m256i);
+            _mm256_storeu_si256(dp.add(i + 16) as *mut __m256i, _mm256_sub_epi16(v1, s1));
             i += 32;
         }
     }
@@ -541,6 +688,36 @@ mod simd_x86 {
     }
 }
 
+#[inline(always)]
+fn add_inplace(dst: &mut [i16; HIDDEN_SIZE], add: &[i16; HIDDEN_SIZE], use_avx2: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        unsafe {
+            simd_x86::add_inplace_avx2(dst, add);
+        }
+        return;
+    }
+    let _ = use_avx2;
+    for i in 0..HIDDEN_SIZE {
+        dst[i] = dst[i].wrapping_add(add[i]);
+    }
+}
+
+#[inline(always)]
+fn sub_inplace(dst: &mut [i16; HIDDEN_SIZE], sub: &[i16; HIDDEN_SIZE], use_avx2: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        unsafe {
+            simd_x86::sub_inplace_avx2(dst, sub);
+        }
+        return;
+    }
+    let _ = use_avx2;
+    for i in 0..HIDDEN_SIZE {
+        dst[i] = dst[i].wrapping_sub(sub[i]);
+    }
+}
+
 /// Recompute both perspectives of `acc` from scratch for `board`.
 pub fn refresh(board: &Board, acc: &mut Accumulator) {
     let Some(net) = network() else {
@@ -553,6 +730,8 @@ pub fn refresh_with(net: &Network, board: &Board, acc: &mut Accumulator) {
     acc.sides[WHITE] = net.ft_bias;
     acc.sides[BLACK] = net.ft_bias;
 
+    let wk = board.king_sq(WHITE);
+    let bk = board.king_sq(BLACK);
     let use_avx2 = has_avx2();
     for color in 0..2 {
         for piece in 0..6 {
@@ -560,103 +739,147 @@ pub fn refresh_with(net: &Network, board: &Board, acc: &mut Accumulator) {
             while bb != 0 {
                 let sq = bb.trailing_zeros() as usize;
                 bb &= bb - 1;
-                let fw = &net.ft_weights[feature_idx(WHITE, color, piece, sq)];
-                let fb = &net.ft_weights[feature_idx(BLACK, color, piece, sq)];
+                let fw = &net.ft_weights[feature_idx(WHITE, wk, color, piece, sq)];
+                let fb = &net.ft_weights[feature_idx(BLACK, bk, color, piece, sq)];
                 let [dst_w, dst_b] = &mut acc.sides;
-                #[cfg(target_arch = "x86_64")]
-                if use_avx2 {
-                    unsafe {
-                        simd_x86::add_inplace_avx2(dst_w, fw);
-                        simd_x86::add_inplace_avx2(dst_b, fb);
-                    }
-                    continue;
-                }
-                let _ = use_avx2;
-                for i in 0..HIDDEN_SIZE {
-                    dst_w[i] = dst_w[i].wrapping_add(fw[i]);
-                    dst_b[i] = dst_b[i].wrapping_add(fb[i]);
-                }
+                add_inplace(dst_w, fw, use_avx2);
+                add_inplace(dst_b, fb, use_avx2);
             }
         }
     }
 }
 
-/// Apply a deferred `DirtyOp` from `src` into `dst` using the fastest available SIMD path.
+/// Fast Finny-table refresh for a single perspective `p` (zero heap allocation via disjoint board borrows).
 #[inline]
-pub fn apply_dirty(net: &Network, src: &Accumulator, dst: &mut Accumulator, op: DirtyOp) {
+pub fn finny_refresh_side(
+    net: &Network,
+    pieces: &[u64; 6],
+    colors: &[u64; 2],
+    ksq: usize,
+    finny: &mut FinnyTable,
+    dst_side: &mut [i16; HIDDEN_SIZE],
+    p: usize,
+) {
+    let (bucket, mirror_xor) = king_bucket_and_mirror(p, ksq);
+    let mirror_idx = usize::from(mirror_xor != 0);
+    let entry = &mut finny.entries[p][mirror_idx][bucket];
     let use_avx2 = has_avx2();
-    let us = op.us as usize;
-    match op.kind {
-        1 => {
-            // sub_add (quiet / double pawn / quiet promotion)
-            for p in 0..2 {
-                let sub = &net.ft_weights[feature_idx(p, us, op.moved_piece as usize, op.from as usize)];
-                let add = &net.ft_weights[feature_idx(p, us, op.to_piece as usize, op.to as usize)];
-                #[cfg(target_arch = "x86_64")]
-                if use_avx2 {
-                    unsafe {
-                        simd_x86::sub_add_avx2(&src.sides[p], &mut dst.sides[p], sub, add);
-                    }
+
+    if !entry.valid {
+        entry.acc = net.ft_bias;
+        for color in 0..2 {
+            for piece in 0..6 {
+                let mut bb = pieces[piece] & colors[color];
+                entry.bb[color][piece] = bb;
+                while bb != 0 {
+                    let sq = bb.trailing_zeros() as usize;
+                    bb &= bb - 1;
+                    let f = &net.ft_weights[feature_idx(p, ksq, color, piece, sq)];
+                    add_inplace(&mut entry.acc, f, use_avx2);
+                }
+            }
+        }
+        entry.valid = true;
+    } else {
+        for color in 0..2 {
+            for piece in 0..6 {
+                let cur = pieces[piece] & colors[color];
+                let prev = entry.bb[color][piece];
+                let diff = cur ^ prev;
+                if diff == 0 {
                     continue;
                 }
-                let s = &src.sides[p];
-                let d = &mut dst.sides[p];
-                for i in 0..HIDDEN_SIZE {
-                    d[i] = s[i].wrapping_sub(sub[i]).wrapping_add(add[i]);
+                let mut removed = prev & diff;
+                let mut added = cur & diff;
+                while removed != 0 {
+                    let sq = removed.trailing_zeros() as usize;
+                    removed &= removed - 1;
+                    let f = &net.ft_weights[feature_idx(p, ksq, color, piece, sq)];
+                    sub_inplace(&mut entry.acc, f, use_avx2);
                 }
+                while added != 0 {
+                    let sq = added.trailing_zeros() as usize;
+                    added &= added - 1;
+                    let f = &net.ft_weights[feature_idx(p, ksq, color, piece, sq)];
+                    add_inplace(&mut entry.acc, f, use_avx2);
+                }
+                entry.bb[color][piece] = cur;
+            }
+        }
+    }
+
+    *dst_side = entry.acc;
+}
+
+/// Apply a deferred `DirtyOp` for a SINGLE perspective `p` from `src` into `dst`.
+#[inline]
+pub fn apply_dirty_side(
+    net: &Network,
+    src: &[i16; HIDDEN_SIZE],
+    dst: &mut [i16; HIDDEN_SIZE],
+    op: DirtyOp,
+    p: usize,
+) {
+    let use_avx2 = has_avx2();
+    let us = op.us as usize;
+    let ksq = op.ksq[p] as usize;
+    match op.dirty[p] {
+        1 => {
+            let sub = &net.ft_weights[feature_idx(p, ksq, us, op.moved_piece as usize, op.from as usize)];
+            let add = &net.ft_weights[feature_idx(p, ksq, us, op.to_piece as usize, op.to as usize)];
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                unsafe {
+                    simd_x86::sub_add_avx2(src, dst, sub, add);
+                }
+                return;
+            }
+            for i in 0..HIDDEN_SIZE {
+                dst[i] = src[i].wrapping_sub(sub[i]).wrapping_add(add[i]);
             }
         }
         2 => {
-            // sub_sub_add (capture / en passant / capture promotion)
-            for p in 0..2 {
-                let sub1 = &net.ft_weights[feature_idx(p, us, op.moved_piece as usize, op.from as usize)];
-                let sub2 = &net.ft_weights[feature_idx(
-                    p,
-                    op.cap_color as usize,
-                    op.cap_piece as usize,
-                    op.cap_sq as usize,
-                )];
-                let add = &net.ft_weights[feature_idx(p, us, op.to_piece as usize, op.to as usize)];
-                #[cfg(target_arch = "x86_64")]
-                if use_avx2 {
-                    unsafe {
-                        simd_x86::sub_sub_add_avx2(&src.sides[p], &mut dst.sides[p], sub1, sub2, add);
-                    }
-                    continue;
+            let sub1 = &net.ft_weights[feature_idx(p, ksq, us, op.moved_piece as usize, op.from as usize)];
+            let sub2 = &net.ft_weights[feature_idx(
+                p,
+                ksq,
+                op.cap_color as usize,
+                op.cap_piece as usize,
+                op.cap_sq as usize,
+            )];
+            let add = &net.ft_weights[feature_idx(p, ksq, us, op.to_piece as usize, op.to as usize)];
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                unsafe {
+                    simd_x86::sub_sub_add_avx2(src, dst, sub1, sub2, add);
                 }
-                let s = &src.sides[p];
-                let d = &mut dst.sides[p];
-                for i in 0..HIDDEN_SIZE {
-                    d[i] = s[i]
-                        .wrapping_sub(sub1[i])
-                        .wrapping_sub(sub2[i])
-                        .wrapping_add(add[i]);
-                }
+                return;
+            }
+            for i in 0..HIDDEN_SIZE {
+                dst[i] = src[i]
+                    .wrapping_sub(sub1[i])
+                    .wrapping_sub(sub2[i])
+                    .wrapping_add(add[i]);
             }
         }
         3 => {
-            // castle
-            for p in 0..2 {
-                let sub_k = &net.ft_weights[feature_idx(p, us, KING, op.from as usize)];
-                let add_k = &net.ft_weights[feature_idx(p, us, KING, op.to as usize)];
-                let sub_r = &net.ft_weights[feature_idx(p, us, ROOK, op.r_from as usize)];
-                let add_r = &net.ft_weights[feature_idx(p, us, ROOK, op.r_to as usize)];
-                #[cfg(target_arch = "x86_64")]
-                if use_avx2 {
-                    unsafe {
-                        simd_x86::castle_avx2(&src.sides[p], &mut dst.sides[p], sub_k, add_k, sub_r, add_r);
-                    }
-                    continue;
+            let sub_k = &net.ft_weights[feature_idx(p, ksq, us, KING, op.from as usize)];
+            let add_k = &net.ft_weights[feature_idx(p, ksq, us, KING, op.to as usize)];
+            let sub_r = &net.ft_weights[feature_idx(p, ksq, us, ROOK, op.r_from as usize)];
+            let add_r = &net.ft_weights[feature_idx(p, ksq, us, ROOK, op.r_to as usize)];
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                unsafe {
+                    simd_x86::castle_avx2(src, dst, sub_k, add_k, sub_r, add_r);
                 }
-                let s = &src.sides[p];
-                let d = &mut dst.sides[p];
-                for i in 0..HIDDEN_SIZE {
-                    d[i] = s[i]
-                        .wrapping_sub(sub_k[i])
-                        .wrapping_add(add_k[i])
-                        .wrapping_sub(sub_r[i])
-                        .wrapping_add(add_r[i]);
-                }
+                return;
+            }
+            for i in 0..HIDDEN_SIZE {
+                dst[i] = src[i]
+                    .wrapping_sub(sub_k[i])
+                    .wrapping_add(add_k[i])
+                    .wrapping_sub(sub_r[i])
+                    .wrapping_add(add_r[i]);
             }
         }
         _ => {}

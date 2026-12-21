@@ -4,17 +4,11 @@ Fast GPU NNUE Trainer for Ketmon (PyTorch CUDA + Vectorized Bullet 32-byte .data
 
 Supports:
   - Gen 1 (`KTNNUE01`): (768 -> 256)x2 -> 1
-  - Gen 2 (`KTNNUE02`): (768 -> 384/512)x2 -> 8 output material buckets
+  - Gen 2 (`KTNNUE02`): (768 -> 384/512)x2 -> 8 output buckets
+  - Gen 3 (`KTNNUE03`): (768x8 King Buckets w/ Horizontal Mirroring + Shared Factorizer -> 512/768/1024)x2 -> 8 output buckets
 
 All variants use SCReLU activation, int16 feature/output weights (QA=255, QB=256),
 i32 output biases, and automatic logistic WDL scale calibration (`--eval-scale auto`).
-
-Examples:
-  # Gen 2 (512 hidden, 8 output buckets) on 50M positions:
-  python nnue/train_nnue.py --data gen2_50m.data --out engine-rs/nnue/ketmon.nnue --hidden 512 --buckets 8 --epochs 18
-
-  # Train across multiple .data files concatenated logically:
-  python nnue/train_nnue.py --data gen2_p1.data gen2_p2.data --out engine-rs/nnue/ketmon.nnue --hidden 512 --buckets 8
 """
 import argparse
 import math
@@ -25,9 +19,24 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-INPUT_SIZE = 768
+BASE_INPUT_SIZE = 768
 QA = 255
 QB = 256
+
+# Exact mirror of Rust `nnue::KING_BUCKET_MAP`
+KING_BUCKET_MAP = np.array(
+    [
+        0, 0, 1, 2, 2, 1, 0, 0,
+        3, 3, 4, 4, 4, 4, 3, 3,
+        5, 5, 5, 5, 5, 5, 5, 5,
+        5, 5, 5, 5, 5, 5, 5, 5,
+        6, 6, 6, 6, 6, 6, 6, 6,
+        6, 6, 6, 6, 6, 6, 6, 6,
+        7, 7, 7, 7, 7, 7, 7, 7,
+        7, 7, 7, 7, 7, 7, 7, 7,
+    ],
+    dtype=np.int32,
+)
 
 BULLET_DTYPE = np.dtype(
     [
@@ -43,8 +52,8 @@ BULLET_DTYPE = np.dtype(
 assert BULLET_DTYPE.itemsize == 32
 
 
-def unpack_bullet_chunk(records: np.ndarray, num_buckets: int):
-    """Vectorized C-speed unpacking of Bullet 32-byte records into EmbeddingBag inputs + material buckets."""
+def unpack_bullet_chunk(records: np.ndarray, num_buckets: int, king_buckets: int = 1):
+    """Vectorized C-speed unpacking of Bullet 32-byte records into EmbeddingBag inputs + king/material buckets."""
     n = len(records)
     occ_bytes = np.ascontiguousarray(records["occ"]).view(np.uint8).reshape(n, 8)
     mask = np.unpackbits(occ_bytes, axis=1, bitorder="little")  # (n, 64)
@@ -68,8 +77,22 @@ def unpack_bullet_chunk(records: np.ndarray, num_buckets: int):
     is_opp = (nibs >> 3) & 1
     stm_sq_i32 = stm_sq.astype(np.int32)
 
-    stm_feat = (is_opp * 384 + piece * 64 + stm_sq_i32).astype(np.int32)
-    ntm_feat = ((is_opp ^ 1) * 384 + piece * 64 + (stm_sq_i32 ^ 56)).astype(np.int32)
+    if king_buckets <= 1:
+        stm_feat = (is_opp * 384 + piece * 64 + stm_sq_i32).astype(np.int32)
+        ntm_feat = ((is_opp ^ 1) * 384 + piece * 64 + (stm_sq_i32 ^ 56)).astype(np.int32)
+    else:
+        # Both `ksq` and `opp_ksq` in BulletRecord are already own-perspective relative (0..63).
+        stm_ksq = records["ksq"].astype(np.int32)
+        ntm_ksq = records["opp_ksq"].astype(np.int32)
+        stm_mirror = np.where((stm_ksq & 7) >= 4, 7, 0).astype(np.int32)
+        ntm_mirror = np.where((ntm_ksq & 7) >= 4, 7, 0).astype(np.int32)
+        stm_kb = KING_BUCKET_MAP[stm_ksq]
+        ntm_kb = KING_BUCKET_MAP[ntm_ksq]
+
+        stm_base = is_opp * 384 + piece * 64 + (stm_sq_i32 ^ stm_mirror[row_idx])
+        ntm_base = (is_opp ^ 1) * 384 + piece * 64 + ((stm_sq_i32 ^ 56) ^ ntm_mirror[row_idx])
+        stm_feat = (stm_kb[row_idx] * BASE_INPUT_SIZE + stm_base).astype(np.int32)
+        ntm_feat = (ntm_kb[row_idx] * BASE_INPUT_SIZE + ntm_base).astype(np.int32)
 
     if num_buckets <= 1:
         buckets = np.zeros(n, dtype=np.int64)
@@ -109,23 +132,40 @@ def fit_optimal_eval_scale(sample_records: np.ndarray) -> float:
 
 
 class KetmonNNUE(nn.Module):
-    def __init__(self, hidden: int = 512, buckets: int = 8):
+    def __init__(self, hidden: int = 768, buckets: int = 8, king_buckets: int = 8):
         super().__init__()
         self.hidden = hidden
         self.buckets = buckets
-        self.ft = nn.EmbeddingBag(INPUT_SIZE, hidden, mode="sum", sparse=False)
+        self.king_buckets = king_buckets
+        self.input_size = BASE_INPUT_SIZE * king_buckets
+
+        self.ft = nn.EmbeddingBag(self.input_size, hidden, mode="sum", sparse=False)
+        if king_buckets > 1:
+            # Shared 768-feature Factorizer: lets rare king buckets inherit full-dataset knowledge,
+            # then gets folded cleanly into `ft.weight` at export time with ZERO runtime cost!
+            self.ft_base = nn.EmbeddingBag(BASE_INPUT_SIZE, hidden, mode="sum", sparse=False)
+            nn.init.normal_(self.ft_base.weight, mean=0.0, std=1.0 / math.sqrt(32.0))
+            nn.init.zeros_(self.ft.weight)
+        else:
+            self.ft_base = None
+            nn.init.normal_(self.ft.weight, mean=0.0, std=1.0 / math.sqrt(32.0))
+
         self.ft_bias = nn.Parameter(torch.zeros(hidden))
         self.out_w = nn.Parameter(torch.empty(buckets, hidden * 2))
         self.out_b = nn.Parameter(torch.zeros(buckets))
 
-        nn.init.normal_(self.ft.weight, mean=0.0, std=1.0 / math.sqrt(32.0))
         nn.init.zeros_(self.ft_bias)
         nn.init.normal_(self.out_w, mean=0.0, std=1.0 / math.sqrt(hidden * 2))
         nn.init.zeros_(self.out_b)
 
     def forward(self, stm_feat, ntm_feat, offsets, buckets):
-        stm_acc = self.ft(stm_feat, offsets) + self.ft_bias
-        ntm_acc = self.ft(ntm_feat, offsets) + self.ft_bias
+        if self.ft_base is not None:
+            stm_acc = self.ft(stm_feat, offsets) + self.ft_base(stm_feat % BASE_INPUT_SIZE, offsets) + self.ft_bias
+            ntm_acc = self.ft(ntm_feat, offsets) + self.ft_base(ntm_feat % BASE_INPUT_SIZE, offsets) + self.ft_bias
+        else:
+            stm_acc = self.ft(stm_feat, offsets) + self.ft_bias
+            ntm_acc = self.ft(ntm_feat, offsets) + self.ft_bias
+
         stm_act = torch.clamp(stm_acc, 0.0, 1.0).square()
         ntm_act = torch.clamp(ntm_acc, 0.0, 1.0).square()
         h = torch.cat([stm_act, ntm_act], dim=1)
@@ -137,34 +177,59 @@ class KetmonNNUE(nn.Module):
 
     @torch.no_grad()
     def clamp_for_quantization(self):
-        # Guarantees int16 safety & 32-element SIMD overflow-free i32 sums:
-        #   ft_w * 255 in [-505, 505] -> 32 pieces + bias << 32767 (i16)
-        #   out_w * 256 in [-507, 507] -> 32 * 255^2 * 511 = 1.06B < i32::MAX
-        self.ft.weight.clamp_(-1.98, 1.98)
+        # Guarantees int16 safety & AVX2/SSE2 overflow-free i32 sums:
+        #   folded ft_w * 255 in [-765, 765] -> 32 pieces + bias << 32767 (i16)
+        #   out_w * 256 in [-507, 507] -> exact 4*q + r SIMD madd_epi16 overflow-proof up to H=1024
+        if self.ft_base is not None:
+            self.ft.weight.clamp_(-1.5, 1.5)
+            self.ft_base.weight.clamp_(-1.5, 1.5)
+        else:
+            self.ft.weight.clamp_(-1.98, 1.98)
         self.ft_bias.clamp_(-1.98, 1.98)
         self.out_w.clamp_(-1.98, 1.98)
         self.out_b.clamp_(-4.0, 4.0)
+
+    @torch.no_grad()
+    def folded_ft_weight(self) -> torch.Tensor:
+        if self.ft_base is None:
+            return self.ft.weight.detach().cpu()
+        base = self.ft_base.weight.detach().cpu().repeat(self.king_buckets, 1)
+        return (self.ft.weight.detach().cpu() + base).clamp(-3.0, 3.0)
 
 
 def export_quantized(model: KetmonNNUE, out_path: str, eval_scale: float):
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with torch.no_grad():
-        ft_w = torch.round(model.ft.weight.detach().cpu() * QA).clamp(-32767, 32767).to(torch.int16).numpy()
+        ft_w = torch.round(model.folded_ft_weight() * QA).clamp(-32767, 32767).to(torch.int16).numpy()
         ft_b = torch.round(model.ft_bias.detach().cpu() * QA).clamp(-32767, 32767).to(torch.int16).numpy()
         out_w = torch.round(model.out_w.detach().cpu() * QB).clamp(-511, 511).to(torch.int16).numpy()
         out_b = torch.round(model.out_b.detach().cpu() * (QA * QB)).to(torch.int32).numpy()
 
-    magic = b"KTNNUE02" if model.buckets > 1 or model.hidden != 256 else b"KTNNUE01"
-    header = struct.pack(
-        "<8sIIiiiI",
-        magic,
-        INPUT_SIZE,
-        model.hidden,
-        QA,
-        QB,
-        int(round(eval_scale)),
-        model.buckets,
-    )
+    if model.king_buckets > 1:
+        magic = b"KTNNUE03"
+        header = struct.pack(
+            "<8sIIiiiHH",
+            magic,
+            model.input_size,
+            model.hidden,
+            QA,
+            QB,
+            int(round(eval_scale)),
+            model.buckets,
+            model.king_buckets,
+        )
+    else:
+        magic = b"KTNNUE02" if model.buckets > 1 or model.hidden != 256 else b"KTNNUE01"
+        header = struct.pack(
+            "<8sIIiiiI",
+            magic,
+            model.input_size,
+            model.hidden,
+            QA,
+            QB,
+            int(round(eval_scale)),
+            model.buckets,
+        )
     assert len(header) == 32
 
     with open(out_path, "wb") as f:
@@ -203,7 +268,7 @@ def eval_quantized_reference(ft_w, ft_b, out_w, out_b, stm_feat, ntm_feat, offse
 class MultiFileDataset:
     """Supports single or multiple Bullet .data files, either RAM-loaded (fast global shuffle) or memmap-streamed."""
 
-    def __init__(self, paths, max_ram_gb: float = 2.5):
+    def __init__(self, paths, max_ram_gb: float = 4.0):
         self.mmaps = []
         self.lengths = []
         total_bytes = 0
@@ -247,16 +312,17 @@ def main():
     parser = argparse.ArgumentParser(description="Train Ketmon NNUE on GPU from Bullet .data files")
     parser.add_argument("--data", nargs="+", required=True, help="One or more Bullet 32-byte .data files")
     parser.add_argument("--out", default="engine-rs/nnue/ketmon.nnue", help="Output .nnue weights path")
-    parser.add_argument("--hidden", type=int, default=512, choices=[256, 384, 512], help="Hidden layer width per perspective")
-    parser.add_argument("--buckets", type=int, default=8, choices=[1, 8], help="Output material buckets (1=Gen1, 8=Gen2)")
-    parser.add_argument("--epochs", type=int, default=18, help="Number of training epochs")
+    parser.add_argument("--hidden", type=int, default=768, choices=[256, 384, 512, 768, 1024], help="Hidden layer width")
+    parser.add_argument("--buckets", type=int, default=8, choices=[1, 8], help="Output material buckets (1 or 8)")
+    parser.add_argument("--king-buckets", type=int, default=8, choices=[1, 8], help="Input king buckets (1=Gen1/2, 8=Gen3 HM)")
+    parser.add_argument("--epochs", type=int, default=10, help="Number of training epochs")
     parser.add_argument("--batch-size", type=int, default=16384, help="Training batch size")
     parser.add_argument("--lr", type=float, default=1.2e-3, help="Initial learning rate")
     parser.add_argument("--weight-decay", type=float, default=5e-5, help="AdamW weight decay")
     parser.add_argument("--eval-scale", default="auto", help="WDL logistic scale in cp, or 'auto'")
-    parser.add_argument("--wdl-weight", type=float, default=0.35, help="Blend weight on game WDL (0=eval only, 1=WDL only)")
-    parser.add_argument("--val-size", type=int, default=65536, help="Validation set size (tail of dataset)")
-    parser.add_argument("--max-ram-gb", type=float, default=2.5, help="Max dataset GB to load into RAM for global shuffle")
+    parser.add_argument("--wdl-weight", type=float, default=0.30, help="Blend weight on game WDL (0=eval only, 1=WDL only)")
+    parser.add_argument("--val-size", type=int, default=131072, help="Validation set size (tail of dataset)")
+    parser.add_argument("--max-ram-gb", type=float, default=4.0, help="Max dataset GB to load into RAM for global shuffle")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     args = parser.parse_args()
 
@@ -279,7 +345,12 @@ def main():
     else:
         eval_scale = float(args.eval_scale)
 
-    print(f"=== Ketmon NNUE Trainer (768 -> {args.hidden})x2 -> {args.buckets} SCReLU ===")
+    arch_tag = (
+        f"(768x{args.king_buckets} HM+Fact -> {args.hidden})x2 -> {args.buckets}"
+        if args.king_buckets > 1
+        else f"(768 -> {args.hidden})x2 -> {args.buckets}"
+    )
+    print(f"=== Ketmon NNUE Trainer {arch_tag} SCReLU ===")
     print(
         f"Device: {device}" + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else "")
         + f" | scale={eval_scale:.0f} cp | wdl_weight={args.wdl_weight:.2f} | wd={args.weight_decay:.1e}"
@@ -289,7 +360,9 @@ def main():
         f"| Mode: {'RAM global shuffle' if ds.in_ram else 'Streaming superbatch memmap'}"
     )
 
-    val_stm, val_ntm, val_off, val_bkt, val_scores, val_wdl = unpack_bullet_chunk(val_records, args.buckets)
+    val_stm, val_ntm, val_off, val_bkt, val_scores, val_wdl = unpack_bullet_chunk(
+        val_records, args.buckets, args.king_buckets
+    )
     val_stm_t = torch.from_numpy(val_stm).to(device)
     val_ntm_t = torch.from_numpy(val_ntm).to(device)
     val_off_t = torch.from_numpy(val_off).to(device)
@@ -298,7 +371,7 @@ def main():
     val_wdl_t = torch.from_numpy(val_wdl).to(device)
     val_target = (1.0 - args.wdl_weight) * val_eval_prob + args.wdl_weight * val_wdl_t
 
-    model = KetmonNNUE(args.hidden, args.buckets).to(device)
+    model = KetmonNNUE(args.hidden, args.buckets, args.king_buckets).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=args.lr * 0.01)
 
@@ -322,7 +395,7 @@ def main():
                 if len(idx) < 64:
                     continue
                 sub = ds.data[idx]
-                s_f, n_f, off, bkt, sc, wdl = unpack_bullet_chunk(sub, args.buckets)
+                s_f, n_f, off, bkt, sc, wdl = unpack_bullet_chunk(sub, args.buckets, args.king_buckets)
                 s_t = torch.from_numpy(s_f).to(device, non_blocking=True)
                 n_t = torch.from_numpy(n_f).to(device, non_blocking=True)
                 o_t = torch.from_numpy(off).to(device, non_blocking=True)
@@ -351,7 +424,7 @@ def main():
                     sub = chunk[b_lo : b_lo + args.batch_size]
                     if len(sub) < 64:
                         continue
-                    s_f, n_f, off, bkt, sc, wdl = unpack_bullet_chunk(sub, args.buckets)
+                    s_f, n_f, off, bkt, sc, wdl = unpack_bullet_chunk(sub, args.buckets, args.king_buckets)
                     s_t = torch.from_numpy(s_f).to(device, non_blocking=True)
                     n_t = torch.from_numpy(n_f).to(device, non_blocking=True)
                     o_t = torch.from_numpy(off).to(device, non_blocking=True)
@@ -398,7 +471,9 @@ def main():
 
     with torch.no_grad():
         sample_n = min(1024, val_n)
-        s_f, n_f, off, bkt, _, _ = unpack_bullet_chunk(val_records[:sample_n], args.buckets)
+        s_f, n_f, off, bkt, _, _ = unpack_bullet_chunk(
+            val_records[:sample_n], args.buckets, args.king_buckets
+        )
         float_cp = (
             model(
                 torch.from_numpy(s_f).to(device),
@@ -417,7 +492,7 @@ def main():
     total_dt = time.time() - t_start
     print(
         f"\nTraining complete in {total_dt:.1f}s! Best val_loss={best_val_loss:.6f}"
-        f"\nExported: {args.out} ({out_size:,} bytes, hidden={args.hidden}, buckets={args.buckets}, scale={eval_scale:.0f}cp)"
+        f"\nExported: {args.out} ({out_size:,} bytes, hidden={args.hidden}, buckets={args.buckets}, kbuckets={args.king_buckets}, scale={eval_scale:.0f}cp)"
         f"\nQuantization error vs float: MAE={mae:.2f} cp, Max={max_err:.2f} cp"
     )
 

@@ -10,7 +10,7 @@ primary_region = "fra"
 # Background worker only (no [http_service], no public IPv4 needed)
 # Modes: --bullet-all (Ultra+Hyper+Bullet), --bullet0 (1+0), --bullet (2+1/1+1), --matchmake (Blitz)
 [processes]
-  worker = "node src/lichess-bot.js --bullet-all --games 1"
+  worker = "node src/lichess-bot.js --matchmake --games 1"
 
 [[vm]]
   cpu_kind = "shared"
