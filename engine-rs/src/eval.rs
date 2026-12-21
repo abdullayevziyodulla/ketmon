@@ -1,10 +1,15 @@
 // Bitboard Tapered Evaluation with O(1) Lazy Eval, Pawn Hash Table, Pawn-Safe Mobility,
 // Coordinated King Safety, Outposts, 7th-Rank Rooks, Mop-Up & 50-Move Progress Damping.
-use crate::attacks::{bishop_attacks, queen_attacks, rook_attacks, tables};
+#[cfg(not(has_nnue))]
+use crate::attacks::{bishop_attacks, queen_attacks, rook_attacks};
+use crate::attacks::tables;
+#[cfg(not(has_nnue))]
 use crate::bitboard::{
     bit, black_pawn_attacks, pop_lsb, white_pawn_attacks, ADJACENT_FILES, FILES, RANK_3, RANK_4,
     RANK_5, RANK_6,
 };
+#[cfg(has_nnue)]
+use crate::bitboard::{bit, pop_lsb, ADJACENT_FILES, FILES, RANK_3, RANK_4, RANK_5, RANK_6};
 use crate::board::Board;
 use crate::types::*;
 
@@ -172,6 +177,16 @@ pub fn evaluate(board: &Board, pawn_tt: &mut PawnTable, alpha: i32, beta: i32) -
 }
 
 #[inline(always)]
+#[cfg(has_nnue)]
+fn evaluate_inner(board: &Board, _pawn_tt: &mut PawnTable, _alpha: i32, _beta: i32, _allow_lazy: bool) -> i32 {
+    let mut score = board.evaluate_nnue();
+    if board.halfmove >= 14 && board.halfmove < 100 {
+        score = (score * (100 - board.halfmove as i32)) / 100;
+    }
+    score.clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
+}
+
+#[cfg(not(has_nnue))]
 fn evaluate_inner(board: &Board, pawn_tt: &mut PawnTable, alpha: i32, beta: i32, allow_lazy: bool) -> i32 {
     // === PASS 1: O(1) Incremental Material + PeSTO + Bishop Pair ===
     let mut mg = board.mg;

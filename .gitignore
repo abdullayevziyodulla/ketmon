@@ -2,5 +2,9 @@
 node_modules/
 engine-rs/target/
 engine-rs/target-staging/
+engines/
+.venv-nnue/
+*.data
+ketmon-*-baseline.exe
 *.log
 .DS_Store

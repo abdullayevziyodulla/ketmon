@@ -4,8 +4,10 @@ mod attacks;
 mod bitboard;
 mod board;
 mod book;
+mod datagen;
 mod eval;
 mod movegen;
+mod nnue;
 mod pst;
 mod search;
 mod see;
@@ -161,15 +163,18 @@ fn run_bench() {
 }
 
 fn main() {
-    // Initialize magic bitboards & Zobrist keys upfront
+    // Initialize magic bitboards, Zobrist keys & NNUE (if embedded) upfront
     let _ = attacks::tables();
     let _ = zobrist::keys();
+    let _ = nnue::network();
 
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--perft") {
         run_perft_suite();
     } else if args.iter().any(|a| a == "--bench") {
         run_bench();
+    } else if args.iter().any(|a| a == "--datagen") {
+        datagen::run_datagen(&args[1..]);
     } else {
         uci::run_uci_loop();
     }
@@ -218,6 +223,12 @@ mod tests {
         b2.load_fen("4r1k1/8/8/4r3/8/8/4R3/4R1K1 w - - 0 1").unwrap();
         let m2 = b2.parse_uci_move("e2e5").unwrap();
         assert_eq!(see(&b2, m2), 500);
+
+        // Quiet blunder onto pawn-defended square
+        let mut b3 = Board::new();
+        b3.load_fen("4k3/3p4/8/8/4Q3/8/8/4K3 w - - 0 1").unwrap();
+        let m3 = b3.parse_uci_move("e4e6").unwrap();
+        assert_eq!(see(&b3, m3), -900);
     }
 
     #[test]
@@ -270,6 +281,143 @@ mod tests {
             assert_eq!(b.eg, fresh.eg);
             assert_eq!(b.phase, fresh.phase);
             assert_eq!(b.pawn_hash, fresh.pawn_hash);
+            assert_eq!(b.non_pawn_hash, fresh.non_pawn_hash);
+            assert_eq!(b.minor_hash, fresh.minor_hash);
+        }
+    }
+
+    #[test]
+    fn test_split_movegen_and_pseudo_legal() {
+        let fens = [
+            START_FEN,
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+            "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+            "rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 2",
+        ];
+
+        for fen in fens {
+            let mut b = Board::new();
+            b.load_fen(fen).unwrap();
+
+            let mut all = movegen::MoveList::new();
+            movegen::generate_moves(&b, &mut all, false);
+
+            let mut split = movegen::MoveList::new();
+            movegen::generate_tacticals(&b, &mut split, true);
+            movegen::generate_quiets(&b, &mut split);
+
+            let mut all_v: Vec<u16> = (0..all.len).map(|i| all.get_move(i).0).collect();
+            let mut split_v: Vec<u16> = (0..split.len).map(|i| split.get_move(i).0).collect();
+            all_v.sort_unstable();
+            split_v.sort_unstable();
+            assert_eq!(all_v, split_v, "split movegen mismatch for FEN: {}", fen);
+
+            // Every generated move must pass is_pseudo_legal
+            for i in 0..all.len {
+                let m = all.get_move(i);
+                assert!(
+                    b.is_pseudo_legal(m),
+                    "generated move {:?} ({}) rejected by is_pseudo_legal in {}",
+                    m,
+                    m.to_uci(),
+                    fen
+                );
+            }
+
+            // Every move passing is_pseudo_legal across a full 16-bit sweep must be in all_v
+            for raw in 1u16..=u16::MAX {
+                let m = types::Move(raw);
+                if b.is_pseudo_legal(m) {
+                    assert!(
+                        all_v.binary_search(&raw).is_ok(),
+                        "illegal move {:?} (flag={}, from={}, to={}) accepted by is_pseudo_legal in {}",
+                        m,
+                        m.flag(),
+                        m.from_sq(),
+                        m.to_sq(),
+                        fen
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_bullet_record_size_and_symmetry() {
+        assert_eq!(std::mem::size_of::<datagen::BulletRecord>(), 32);
+
+        // Asymmetric position (White to move) and its exact vertical/color mirror (Black to move)
+        let mut bw = Board::new();
+        bw.load_fen("r1bq1rk1/ppp2ppp/2n1pn2/3p4/2PP4/2N2N2/PP2PPPP/R1BQKB1R w KQ - 0 6")
+            .unwrap();
+        let mut bb = Board::new();
+        bb.load_fen("r1bqkb1r/pp2pppp/2n2n2/2pp4/3P4/2N1PN2/PPP2PPP/R1BQ1RK1 b kq - 0 6")
+            .unwrap();
+
+        let rw = datagen::BulletRecord::from_board(&bw, 42, 2);
+        let rb = datagen::BulletRecord::from_board(&bb, 42, 2);
+        assert_eq!(rw.to_bytes(), rb.to_bytes());
+        assert_eq!(rw.occ.count_ones(), 31); // exercises odd piece count / last nibble
+        assert_eq!(rw.ksq, 4); // e1 from White STM perspective
+        assert_eq!(rw.opp_ksq, 6); // g8 flipped vertically -> g1 (sq 6)
+    }
+
+    #[test]
+    fn test_nnue_feature_symmetry_and_incremental() {
+        // Verify NNUE perspective symmetry on a synthetic deterministic network
+        let mut net = Box::new(nnue::Network {
+            ft_weights: [[0i16; nnue::HIDDEN_SIZE]; nnue::INPUT_SIZE],
+            ft_bias: [12i16; nnue::HIDDEN_SIZE],
+            out_weights: [0i16; nnue::HIDDEN_SIZE * 2],
+            out_bias: 7,
+            eval_scale: nnue::EVAL_SCALE,
+        });
+        for f in 0..nnue::INPUT_SIZE {
+            for h in 0..nnue::HIDDEN_SIZE {
+                net.ft_weights[f][h] = (((f * 31 + h * 17) % 101) as i16) - 50;
+            }
+        }
+        for h in 0..(nnue::HIDDEN_SIZE * 2) {
+            net.out_weights[h] = (((h * 13) % 81) as i16) - 40;
+        }
+
+        let mut bw = Board::new();
+        bw.load_fen("r1bq1rk1/ppp2ppp/2n1pn2/3p4/2PP4/2N2N2/PP2PPPP/R1BQKB1R w KQ - 0 6")
+            .unwrap();
+        let mut bb = Board::new();
+        bb.load_fen("r1bqkb1r/pp2pppp/2n2n2/2pp4/3P4/2N1PN2/PPP2PPP/R1BQ1RK1 b kq - 0 6")
+            .unwrap();
+
+        let mut acc_w = nnue::Accumulator::default();
+        let mut acc_b = nnue::Accumulator::default();
+        nnue::refresh_with(&net, &bw, &mut acc_w);
+        nnue::refresh_with(&net, &bb, &mut acc_b);
+
+        assert_eq!(
+            nnue::evaluate_acc_with(&net, &acc_w, types::WHITE),
+            nnue::evaluate_acc_with(&net, &acc_b, types::BLACK)
+        );
+
+        // When embedded ketmon.nnue is present, verify incremental accumulator matches full refresh across plies
+        #[cfg(has_nnue)]
+        {
+            let mut b = Board::new();
+            b.load_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")
+                .unwrap();
+            let mut list = movegen::MoveList::new();
+            movegen::generate_moves(&b, &mut list, false);
+            for i in 0..list.len {
+                let m = list.get_move(i);
+                if b.make_move(m) {
+                    let mut fresh = nnue::Accumulator::default();
+                    nnue::refresh(&b, &mut fresh);
+                    assert_eq!(b.nnue_stack[b.nnue_ply].sides, fresh.sides, "NNUE mismatch after {}", m.to_uci());
+                    b.unmake_move();
+                }
+            }
         }
     }
 }

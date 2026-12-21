@@ -26,6 +26,8 @@ pub struct UndoState {
     pub halfmove: u16,
     pub hash: u64,
     pub pawn_hash: u64,
+    pub non_pawn_hash: [u64; 2],
+    pub minor_hash: u64,
     pub mg: i32,
     pub eg: i32,
     pub phase: i32,
@@ -43,10 +45,16 @@ pub struct Board {
     pub fullmove: u16,
     pub hash: u64,
     pub pawn_hash: u64,
+    pub non_pawn_hash: [u64; 2],
+    pub minor_hash: u64,
     pub mg: i32,
     pub eg: i32,
     pub phase: i32,
     pub history: Vec<UndoState>,
+    #[cfg(has_nnue)]
+    pub nnue_stack: Vec<crate::nnue::Accumulator>,
+    #[cfg(has_nnue)]
+    pub nnue_ply: usize,
 }
 
 impl Board {
@@ -68,10 +76,16 @@ impl Board {
             fullmove: 1,
             hash: 0,
             pawn_hash: 0,
+            non_pawn_hash: [0; 2],
+            minor_hash: 0,
             mg: 0,
             eg: 0,
             phase: 0,
             history: Vec::with_capacity(1024),
+            #[cfg(has_nnue)]
+            nnue_stack: vec![crate::nnue::Accumulator::default(); MAX_PLY + 128],
+            #[cfg(has_nnue)]
+            nnue_ply: 0,
         }
     }
 
@@ -101,6 +115,11 @@ impl Board {
         self.hash ^= z;
         if piece == PAWN {
             self.pawn_hash ^= z;
+        } else {
+            self.non_pawn_hash[color] ^= z;
+            if piece == KNIGHT || piece == BISHOP || piece == KING {
+                self.minor_hash ^= z;
+            }
         }
         self.mg += SIGNED_MG[color][piece][sq];
         self.eg += SIGNED_EG[color][piece][sq];
@@ -118,6 +137,11 @@ impl Board {
         self.hash ^= z;
         if piece == PAWN {
             self.pawn_hash ^= z;
+        } else {
+            self.non_pawn_hash[color] ^= z;
+            if piece == KNIGHT || piece == BISHOP || piece == KING {
+                self.minor_hash ^= z;
+            }
         }
         self.mg -= SIGNED_MG[color][piece][sq];
         self.eg -= SIGNED_EG[color][piece][sq];
@@ -137,6 +161,11 @@ impl Board {
         self.hash ^= z;
         if piece == PAWN {
             self.pawn_hash ^= z;
+        } else {
+            self.non_pawn_hash[color] ^= z;
+            if piece == KNIGHT || piece == BISHOP || piece == KING {
+                self.minor_hash ^= z;
+            }
         }
         self.mg += SIGNED_MG[color][piece][to] - SIGNED_MG[color][piece][from];
         self.eg += SIGNED_EG[color][piece][to] - SIGNED_EG[color][piece][from];
@@ -242,6 +271,13 @@ impl Board {
         }
         if self.side == BLACK {
             self.hash ^= zk.side;
+        }
+        #[cfg(has_nnue)]
+        {
+            self.nnue_ply = 0;
+            let mut acc = crate::nnue::Accumulator::default();
+            crate::nnue::refresh(self, &mut acc);
+            self.nnue_stack[0] = acc;
         }
         Ok(())
     }
@@ -398,6 +434,8 @@ impl Board {
             halfmove: self.halfmove,
             hash: self.hash,
             pawn_hash: self.pawn_hash,
+            non_pawn_hash: self.non_pawn_hash,
+            minor_hash: self.minor_hash,
             mg: self.mg,
             eg: self.eg,
             phase: self.phase,
@@ -463,13 +501,87 @@ impl Board {
         }
 
         if self.is_square_attacked(self.king_sq(us), them) {
-            self.unmake_move();
+            self.unmake_move_inner();
             return false;
         }
+
+        #[cfg(has_nnue)]
+        {
+            let next_ply = self.nnue_ply + 1;
+            if next_ply >= self.nnue_stack.len() {
+                self.nnue_stack.resize(next_ply + 64, crate::nnue::Accumulator::default());
+            }
+            let (left, right) = self.nnue_stack.split_at_mut(next_ply);
+            let src = &left[self.nnue_ply];
+            let dst = &mut right[0];
+            match flag {
+                FLAG_QUIET | FLAG_DOUBLE_PAWN => {
+                    crate::nnue::copy_sub_add(src, dst, us, moved, from, to);
+                }
+                FLAG_CASTLE_KING => {
+                    crate::nnue::copy_castle(src, dst, us, from, to, from + 3, from + 1);
+                }
+                FLAG_CASTLE_QUEEN => {
+                    crate::nnue::copy_castle(src, dst, us, from, to, from - 4, from - 1);
+                }
+                FLAG_CAPTURE => {
+                    crate::nnue::copy_sub_sub_add(
+                        src,
+                        dst,
+                        us,
+                        moved,
+                        from,
+                        moved,
+                        to,
+                        them,
+                        captured as usize,
+                        to,
+                    );
+                }
+                FLAG_EN_PASSANT => {
+                    let cap_sq = if us == WHITE { to - 8 } else { to + 8 };
+                    crate::nnue::copy_sub_sub_add(src, dst, us, PAWN, from, PAWN, to, them, PAWN, cap_sq);
+                }
+                _ => {
+                    if captured != NO_PIECE {
+                        crate::nnue::copy_sub_sub_add(
+                            src,
+                            dst,
+                            us,
+                            PAWN,
+                            from,
+                            mv.promo_piece(),
+                            to,
+                            them,
+                            captured as usize,
+                            to,
+                        );
+                    } else {
+                        crate::nnue::copy_sub_add_promo(src, dst, us, from, mv.promo_piece(), to);
+                    }
+                }
+            }
+            self.nnue_ply = next_ply;
+        }
+
         true
     }
 
+    #[cfg(has_nnue)]
+    #[inline(always)]
+    pub fn evaluate_nnue(&self) -> i32 {
+        crate::nnue::evaluate_acc(&self.nnue_stack[self.nnue_ply], self.side)
+    }
+
     pub fn unmake_move(&mut self) {
+        self.unmake_move_inner();
+        #[cfg(has_nnue)]
+        {
+            self.nnue_ply -= 1;
+        }
+    }
+
+    fn unmake_move_inner(&mut self) {
         let undo = self.history.pop().expect("empty history on unmake_move");
         self.side ^= 1;
         let us = self.side;
@@ -520,6 +632,8 @@ impl Board {
         self.halfmove = undo.halfmove;
         self.hash = undo.hash;
         self.pawn_hash = undo.pawn_hash;
+        self.non_pawn_hash = undo.non_pawn_hash;
+        self.minor_hash = undo.minor_hash;
         self.mg = undo.mg;
         self.eg = undo.eg;
         self.phase = undo.phase;
@@ -534,6 +648,8 @@ impl Board {
             halfmove: self.halfmove,
             hash: self.hash,
             pawn_hash: self.pawn_hash,
+            non_pawn_hash: self.non_pawn_hash,
+            minor_hash: self.minor_hash,
             mg: self.mg,
             eg: self.eg,
             phase: self.phase,
@@ -555,9 +671,162 @@ impl Board {
         self.halfmove = undo.halfmove;
         self.hash = undo.hash;
         self.pawn_hash = undo.pawn_hash;
+        self.non_pawn_hash = undo.non_pawn_hash;
+        self.minor_hash = undo.minor_hash;
         self.mg = undo.mg;
         self.eg = undo.eg;
         self.phase = undo.phase;
+    }
+
+    /// Fast pseudo-legality verification for TT, killer, and countermove probes
+    /// before full move generation. Guarantees `make_move(mv)` is safe to invoke.
+    #[inline]
+    pub fn is_pseudo_legal(&self, mv: Move) -> bool {
+        if mv.is_none() {
+            return false;
+        }
+        let from = mv.from_sq();
+        let to = mv.to_sq();
+        if from == to {
+            return false;
+        }
+        let us = self.side;
+        let them = us ^ 1;
+        if (self.colors[us] & bit(from)) == 0 {
+            return false;
+        }
+        let piece = self.mailbox[from] as usize;
+        if piece >= 6 {
+            return false;
+        }
+
+        let flag = mv.flag();
+        let occ = self.occ();
+        let to_bb = bit(to);
+        let t = tables();
+
+        match flag {
+            FLAG_CASTLE_KING => {
+                if piece != KING {
+                    return false;
+                }
+                if us == WHITE {
+                    from == 4
+                        && to == 6
+                        && (self.castling & CASTLE_WK) != 0
+                        && (occ & (bit(5) | bit(6))) == 0
+                        && (self.piece_bb(WHITE, ROOK) & bit(7)) != 0
+                        && !self.is_square_attacked(4, BLACK)
+                        && !self.is_square_attacked(5, BLACK)
+                        && !self.is_square_attacked(6, BLACK)
+                } else {
+                    from == 60
+                        && to == 62
+                        && (self.castling & CASTLE_BK) != 0
+                        && (occ & (bit(61) | bit(62))) == 0
+                        && (self.piece_bb(BLACK, ROOK) & bit(63)) != 0
+                        && !self.is_square_attacked(60, WHITE)
+                        && !self.is_square_attacked(61, WHITE)
+                        && !self.is_square_attacked(62, WHITE)
+                }
+            }
+            FLAG_CASTLE_QUEEN => {
+                if piece != KING {
+                    return false;
+                }
+                if us == WHITE {
+                    from == 4
+                        && to == 2
+                        && (self.castling & CASTLE_WQ) != 0
+                        && (occ & (bit(1) | bit(2) | bit(3))) == 0
+                        && (self.piece_bb(WHITE, ROOK) & bit(0)) != 0
+                        && !self.is_square_attacked(4, BLACK)
+                        && !self.is_square_attacked(3, BLACK)
+                        && !self.is_square_attacked(2, BLACK)
+                } else {
+                    from == 60
+                        && to == 58
+                        && (self.castling & CASTLE_BQ) != 0
+                        && (occ & (bit(57) | bit(58) | bit(59))) == 0
+                        && (self.piece_bb(BLACK, ROOK) & bit(56)) != 0
+                        && !self.is_square_attacked(60, WHITE)
+                        && !self.is_square_attacked(59, WHITE)
+                        && !self.is_square_attacked(58, WHITE)
+                }
+            }
+            FLAG_EN_PASSANT => {
+                if piece != PAWN || self.ep_sq == NO_SQ || to != self.ep_sq as usize || (occ & to_bb) != 0 {
+                    return false;
+                }
+                if (t.pawn[them][to] & bit(from)) == 0 {
+                    return false;
+                }
+                let cap_sq = if us == WHITE { to - 8 } else { to + 8 };
+                (self.piece_bb(them, PAWN) & bit(cap_sq)) != 0
+            }
+            FLAG_DOUBLE_PAWN => {
+                if piece != PAWN || (occ & to_bb) != 0 {
+                    return false;
+                }
+                if us == WHITE {
+                    sq_rank(from) == 1 && to == from + 16 && (occ & bit(from + 8)) == 0
+                } else {
+                    sq_rank(from) == 6 && to == from - 16 && (occ & bit(from - 8)) == 0
+                }
+            }
+            FLAG_QUIET | FLAG_CAPTURE => {
+                if flag == FLAG_CAPTURE {
+                    if (self.colors[them] & to_bb) == 0 {
+                        return false;
+                    }
+                } else if (occ & to_bb) != 0 {
+                    return false;
+                }
+                match piece {
+                    PAWN => {
+                        let r = sq_rank(from);
+                        if (us == WHITE && r == 6) || (us == BLACK && r == 1) {
+                            return false; // must use promotion flag
+                        }
+                        if flag == FLAG_CAPTURE {
+                            (t.pawn[us][from] & to_bb) != 0
+                        } else if us == WHITE {
+                            to == from + 8
+                        } else {
+                            from >= 8 && to == from - 8
+                        }
+                    }
+                    KNIGHT => (t.knight[from] & to_bb) != 0,
+                    BISHOP => (bishop_attacks(from, occ) & to_bb) != 0,
+                    ROOK => (rook_attacks(from, occ) & to_bb) != 0,
+                    QUEEN => ((bishop_attacks(from, occ) | rook_attacks(from, occ)) & to_bb) != 0,
+                    KING => (t.king[from] & to_bb) != 0,
+                    _ => false,
+                }
+            }
+            _ => {
+                // Promotions (quiet or capture); reject unused flags 6 and 7
+                if !mv.is_promo() || piece != PAWN {
+                    return false;
+                }
+                if us == WHITE {
+                    if sq_rank(from) != 6 || sq_rank(to) != 7 {
+                        return false;
+                    }
+                } else if sq_rank(from) != 1 || sq_rank(to) != 0 {
+                    return false;
+                }
+                if mv.is_capture() {
+                    (self.colors[them] & to_bb) != 0 && (t.pawn[us][from] & to_bb) != 0
+                } else if (occ & to_bb) != 0 {
+                    false
+                } else if us == WHITE {
+                    to == from + 8
+                } else {
+                    from >= 8 && to == from - 8
+                }
+            }
+        }
     }
 
     #[inline(always)]
@@ -635,7 +904,7 @@ impl Board {
         let mut list = MoveList::new();
         generate_moves(self, &mut list, false);
         for i in 0..list.len {
-            let m = list.moves[i];
+            let m = list.get_move(i);
             if m.from_sq() == from && m.to_sq() == to {
                 let promo_ok = match promo {
                     Some(p) => m.is_promo() && m.promo_piece() == p,

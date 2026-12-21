@@ -11,7 +11,10 @@ use crate::movegen::perft;
 use crate::search::{SearchOptions, Searcher};
 use crate::types::{INF, START_FEN};
 
-pub const ENGINE_NAME: &str = "Ketmon 2.0";
+#[cfg(has_nnue)]
+pub const ENGINE_NAME: &str = "Ketmon 3.0 NNUE";
+#[cfg(not(has_nnue))]
+pub const ENGINE_NAME: &str = "Ketmon 2.2";
 pub const ENGINE_AUTHOR: &str = "Built from scratch in Rust";
 
 enum WorkerCmd {

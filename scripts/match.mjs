@@ -1,5 +1,5 @@
 // Portable UCI Head-to-Head Match Runner for Ketmon Elo testing.
-// Usage: node scripts/match.mjs <old_bin> <new_bin> [games=20] [base_ms=2000] [inc_ms=50]
+// Usage: node scripts/match.mjs <old_bin> <new_bin> [games=20] [base_ms=2000] [inc_ms=50] [concurrency=1]
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { Board } from '../src/board.js';
@@ -10,14 +10,15 @@ try {
   // ignore if OS disallows changing priority
 }
 
-const [oldBin, newBin, gamesArg = '20', baseMsArg = '2000', incMsArg = '50'] = process.argv.slice(2);
+const [oldBin, newBin, gamesArg = '20', baseMsArg = '2000', incMsArg = '50', concArg = '1'] = process.argv.slice(2);
 if (!oldBin || !newBin) {
-  console.error('Usage: node scripts/match.mjs <old_bin> <new_bin> [games=20] [base_ms=2000] [inc_ms=50]');
+  console.error('Usage: node scripts/match.mjs <old_bin> <new_bin> [games=20] [base_ms=2000] [inc_ms=50] [concurrency=1]');
   process.exit(1);
 }
 
 const BASE_MS = parseInt(baseMsArg, 10);
 const INC_MS = parseInt(incMsArg, 10);
+const CONCURRENCY = Math.max(1, parseInt(concArg, 10) || 1);
 
 // Diverse balanced opening book lines (played from both colors per pair)
 const OPENINGS = [
@@ -149,37 +150,47 @@ async function playGame(whiteEng, blackEng, opening) {
 
 const totalGames = parseInt(gamesArg, 10);
 const pairs = Math.floor(totalGames / 2);
-
-const eOld = startEngine(oldBin);
-const eNew = startEngine(newBin);
-await eOld.init();
-await eNew.init();
+const workers = Math.min(CONCURRENCY, Math.max(1, pairs));
 
 let newW = 0, newL = 0, newD = 0;
-console.log(`Match: NEW vs OLD | ${pairs * 2} games | TC: ${BASE_MS}ms + ${INC_MS}ms`);
+let nextPair = 0;
+let completedPairs = 0;
+console.log(`Match: NEW vs OLD | ${pairs * 2} games | TC: ${BASE_MS}ms + ${INC_MS}ms | Workers: ${workers}`);
 
-for (let p = 0; p < pairs; p++) {
-  const op = OPENINGS[p % OPENINGS.length];
-  const gA = await playGame(eNew, eOld, op);
-  if (gA.result === 1) newW++;
-  else if (gA.result === -1) newL++;
-  else newD++;
+async function runWorker() {
+  const eOld = startEngine(oldBin);
+  const eNew = startEngine(newBin);
+  await eOld.init();
+  await eNew.init();
 
-  const gB = await playGame(eOld, eNew, op);
-  if (gB.result === -1) newW++;
-  else if (gB.result === 1) newL++;
-  else newD++;
+  while (true) {
+    const p = nextPair++;
+    if (p >= pairs) break;
+    const op = OPENINGS[p % OPENINGS.length];
+    const gA = await playGame(eNew, eOld, op);
+    if (gA.result === 1) newW++;
+    else if (gA.result === -1) newL++;
+    else newD++;
 
-  const score = newW + 0.5 * newD;
-  const n = newW + newL + newD;
-  const pct = ((score / n) * 100).toFixed(1);
-  console.log(
-    `Pair ${p + 1}/${pairs}: [${gA.result === 1 ? 'W' : gA.result === -1 ? 'L' : 'D'}(${gA.reason}), ${gB.result === -1 ? 'W' : gB.result === 1 ? 'L' : 'D'}(${gB.reason})]  Total NEW: +${newW} -${newL} =${newD} (${pct}%)`
-  );
+    const gB = await playGame(eOld, eNew, op);
+    if (gB.result === -1) newW++;
+    else if (gB.result === 1) newL++;
+    else newD++;
+
+    completedPairs++;
+    const score = newW + 0.5 * newD;
+    const n = newW + newL + newD;
+    const pct = ((score / n) * 100).toFixed(1);
+    console.log(
+      `Pair ${completedPairs}/${pairs}: [${gA.result === 1 ? 'W' : gA.result === -1 ? 'L' : 'D'}(${gA.reason}), ${gB.result === -1 ? 'W' : gB.result === 1 ? 'L' : 'D'}(${gB.reason})]  Total NEW: +${newW} -${newL} =${newD} (${pct}%)`
+    );
+  }
+
+  eOld.quit();
+  eNew.quit();
 }
 
-eOld.quit();
-eNew.quit();
+await Promise.all(Array.from({ length: workers }, () => runWorker()));
 
 const n = newW + newL + newD;
 const s = (newW + 0.5 * newD) / n;

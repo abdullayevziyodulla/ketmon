@@ -1,9 +1,11 @@
-// High-speed PVS Alpha-Beta Search Engine (Ketmon 2.1):
+// High-speed PVS Alpha-Beta Search Engine (Ketmon 2.2):
+// Staged Move Generation (MovePicker), Multi-Table Correction History (Pawn + Non-Pawn + Minor),
+// ProbCut, 1-ply & 2-ply Continuation History Gravity, Capture History, Quiet History Pruning,
 // Iterative Deepening, Aspiration Windows, TT-backed Quiescence (delta + SEE),
-// Singular Extensions + Multi-Cut, IIR, RFP, Razoring, NMP, LMP, Futility, History Pruning,
+// Singular Extensions + Multi-Cut, IIR, RFP, Razoring, NMP, LMP, Futility,
 // Main-Search SEE Pruning, Logarithmic LMR, Killers, Countermoves,
-// Main + 1-ply/2-ply Continuation History Gravity, Capture History,
-// Pawn Correction History (corrhist), and Node-Fraction/Stability Smart Time Management.
+// and Node-Fraction/Stability Smart Time Management.
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -11,7 +13,7 @@ use std::time::Instant;
 use crate::board::Board;
 use crate::book::probe_book;
 use crate::eval::{evaluate, evaluate_exact, PawnTable};
-use crate::movegen::{generate_moves, MoveList};
+use crate::movegen::{generate_moves, generate_quiets, generate_tacticals, MoveList};
 use crate::see::see;
 use crate::tt::{TranspositionTable, EVAL_NONE, TT_EXACT, TT_LOWER, TT_NONE, TT_UPPER};
 use crate::types::*;
@@ -19,15 +21,15 @@ use crate::types::*;
 const MVV_VAL: [i32; 7] = [100, 320, 330, 500, 900, 20_000, 0];
 const HISTORY_MAX: i32 = 16_384;
 
-// 1-ply Continuation history: [prev_piece (6)][prev_to (64)][cur_piece (6)][cur_to (64)] (~288 KB, L2-friendly)
+// 1-ply & 2-ply Continuation history: [prev_piece (6)][prev_to (64)][cur_piece (6)][cur_to (64)] (~288 KB each)
 const CONT_HIST_STRIDE: usize = 6 * 64;
 const CONT_HIST_LEN: usize = 6 * 64 * CONT_HIST_STRIDE;
 
-// Pawn correction history: [side (2)][pawn_hash & 16383]
+// Multi-table correction history (Pawn, White Non-Pawn, Black Non-Pawn, Minor): [side (2)][hash & 16383]
 const CORR_SIZE: usize = 1 << 14;
 const CORR_MASK: usize = CORR_SIZE - 1;
 const CORR_GRAIN: i32 = 256;
-const CORR_MAX: i32 = CORR_GRAIN * 96;
+const CORR_MAX: i32 = CORR_GRAIN * 80;
 
 static LMR_TABLE: OnceLock<[[i32; 64]; 64]> = OnceLock::new();
 
@@ -49,6 +51,213 @@ fn lmr_table() -> &'static [[i32; 64]; 64] {
 #[inline(always)]
 fn cont_base(prev_piece: usize, prev_to: usize) -> usize {
     (prev_piece * 64 + prev_to) * CONT_HIST_STRIDE
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum PickStage {
+    TtMove,
+    GenCaptures,
+    GoodCaptures,
+    Killer1,
+    Killer2,
+    CounterMove,
+    GenQuiets,
+    Quiets,
+    BadCaptures,
+    Done,
+}
+
+/// Zero-allocation staged move picker backed by a single stack MoveList:
+///   [0 .. good_end]          = Good captures & promotions (SEE >= 0)
+///   [good_end .. bad_end]    = Losing captures (SEE < 0)
+///   [bad_end .. quiet_end]   = Quiet moves (generated & scored ONLY if earlier stages didn't cut off)
+struct MovePicker {
+    stage: PickStage,
+    tt_move: Move,
+    k1: Move,
+    k2: Move,
+    counter: Move,
+    list: MoveList,
+    idx: usize,
+    good_end: usize,
+    bad_end: usize,
+    quiet_end: usize,
+}
+
+impl MovePicker {
+    #[inline(always)]
+    fn new(tt_move: Move, k1: Move, k2: Move, counter: Move) -> Self {
+        MovePicker {
+            stage: PickStage::TtMove,
+            tt_move,
+            k1,
+            k2,
+            counter,
+            list: MoveList::new(),
+            idx: 0,
+            good_end: 0,
+            bad_end: 0,
+            quiet_end: 0,
+        }
+    }
+
+    #[inline]
+    fn next(
+        &mut self,
+        board: &Board,
+        searcher: &Searcher,
+        ply: usize,
+    ) -> Option<(Move, i32, bool)> {
+        loop {
+            match self.stage {
+                PickStage::TtMove => {
+                    self.stage = PickStage::GenCaptures;
+                    if !self.tt_move.is_none() && board.is_pseudo_legal(self.tt_move) {
+                        return Some((self.tt_move, 2_000_000, false));
+                    }
+                }
+                PickStage::GenCaptures => {
+                    self.list.len = 0;
+                    generate_tacticals(board, &mut self.list, true);
+                    let total_caps = self.list.len;
+
+                    // Score captures and partition good (>= 0) to front, bad (< 0) to back
+                    let mut good = 0usize;
+                    let mut bad_buf_moves = [const { MaybeUninit::<Move>::uninit() }; 128];
+                    let mut bad_buf_scores = [const { MaybeUninit::<i32>::uninit() }; 128];
+                    let mut bad_count = 0usize;
+
+                    for i in 0..total_caps {
+                        let m = self.list.get_move(i);
+                        if m == self.tt_move {
+                            continue;
+                        }
+                        let sc = searcher.score_tactical(board, m);
+                        if sc >= 0 || bad_count >= 128 {
+                            self.list.set_move(good, m);
+                            self.list.set_score(good, sc);
+                            good += 1;
+                        } else {
+                            bad_buf_moves[bad_count].write(m);
+                            bad_buf_scores[bad_count].write(sc);
+                            bad_count += 1;
+                        }
+                    }
+
+                    self.good_end = good;
+                    for b in 0..bad_count {
+                        unsafe {
+                            self.list.set_move(good + b, bad_buf_moves[b].assume_init());
+                            self.list.set_score(good + b, bad_buf_scores[b].assume_init());
+                        }
+                    }
+                    self.bad_end = good + bad_count;
+                    self.list.len = self.bad_end;
+                    self.idx = 0;
+                    self.stage = PickStage::GoodCaptures;
+                }
+                PickStage::GoodCaptures => {
+                    if self.idx < self.good_end {
+                        let (m, sc) = self.list.pick_next_range(self.idx, self.good_end);
+                        self.idx += 1;
+                        return Some((m, sc, false));
+                    }
+                    self.stage = PickStage::Killer1;
+                }
+                PickStage::Killer1 => {
+                    self.stage = PickStage::Killer2;
+                    let m = self.k1;
+                    if !m.is_none() && m != self.tt_move && m.is_quiet() && board.is_pseudo_legal(m) {
+                        return Some((m, 900_000, false));
+                    }
+                }
+                PickStage::Killer2 => {
+                    self.stage = PickStage::CounterMove;
+                    let m = self.k2;
+                    if !m.is_none()
+                        && m != self.tt_move
+                        && m != self.k1
+                        && m.is_quiet()
+                        && board.is_pseudo_legal(m)
+                    {
+                        return Some((m, 850_000, false));
+                    }
+                }
+                PickStage::CounterMove => {
+                    self.stage = PickStage::GenQuiets;
+                    let m = self.counter;
+                    if !m.is_none()
+                        && m != self.tt_move
+                        && m != self.k1
+                        && m != self.k2
+                        && m.is_quiet()
+                        && board.is_pseudo_legal(m)
+                    {
+                        return Some((m, 800_000, false));
+                    }
+                }
+                PickStage::GenQuiets => {
+                    let start = self.bad_end;
+                    self.list.len = start;
+                    generate_quiets(board, &mut self.list);
+                    let end = self.list.len;
+
+                    // Score quiets with main history + 1-ply + 2-ply continuation history
+                    // (only fetched when quiet stage is actually reached!)
+                    let us = board.side;
+                    let c1 = searcher
+                        .cont_base_for_ply(ply)
+                        .map(|b| &searcher.cont_history[b..b + CONT_HIST_STRIDE]);
+                    let c2 = searcher
+                        .cont_base_for_ply2(ply)
+                        .map(|b| &searcher.cont_history_2[b..b + CONT_HIST_STRIDE]);
+
+                    for i in start..end {
+                        let m = self.list.get_move(i);
+                        let from = m.from_sq();
+                        let to = m.to_sq();
+                        let mut sc = searcher.history[us][from][to];
+                        let pc = board.mailbox[from] as usize;
+                        if pc < 6 {
+                            let idx = pc * 64 + to;
+                            if let Some(s1) = c1 {
+                                sc += unsafe { *s1.get_unchecked(idx) } as i32;
+                            }
+                            if let Some(s2) = c2 {
+                                sc += unsafe { *s2.get_unchecked(idx) } as i32;
+                            }
+                        }
+                        self.list.set_score(i, sc);
+                    }
+
+                    self.idx = start;
+                    self.quiet_end = end;
+                    self.stage = PickStage::Quiets;
+                }
+                PickStage::Quiets => {
+                    while self.idx < self.quiet_end {
+                        let (m, sc) = self.list.pick_next_range(self.idx, self.quiet_end);
+                        self.idx += 1;
+                        if m == self.tt_move || m == self.k1 || m == self.k2 || m == self.counter {
+                            continue;
+                        }
+                        return Some((m, sc, false));
+                    }
+                    self.idx = self.good_end;
+                    self.stage = PickStage::BadCaptures;
+                }
+                PickStage::BadCaptures => {
+                    if self.idx < self.bad_end {
+                        let (m, sc) = self.list.pick_next_range(self.idx, self.bad_end);
+                        self.idx += 1;
+                        return Some((m, sc, true));
+                    }
+                    self.stage = PickStage::Done;
+                }
+                PickStage::Done => return None,
+            }
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -88,9 +297,12 @@ pub struct Searcher {
     killers: [[Move; 2]; MAX_PLY + 4],
     history: [[[i32; 64]; 64]; 2],
     counter_moves: [[[Move; 64]; 64]; 2],
-    cap_history: [[[i32; 6]; 64]; 6], // [attacker][to][captured]
-    cont_history: Vec<i16>,           // 1-ply & 2-ply continuation history (~576 KB)
-    pawn_corr: Vec<[i32; CORR_SIZE]>, // Pawn correction history (~128 KB)
+    cap_history: [[[i32; 6]; 64]; 6],         // [attacker][to][captured]
+    cont_history: Vec<i16>,                   // 1-ply continuation history (~288 KB)
+    cont_history_2: Vec<i16>,                 // 2-ply continuation history (~288 KB)
+    pawn_corr: Vec<[i32; CORR_SIZE]>,         // Pawn correction history (~128 KB)
+    non_pawn_corr: [Vec<[i32; CORR_SIZE]>; 2],// White & Black non-pawn correction history (~256 KB)
+    minor_corr: Vec<[i32; CORR_SIZE]>,        // Minor-piece + king correction history (~128 KB)
 
     // Per-ply search stacks
     pv_table: [[Move; MAX_PLY + 4]; MAX_PLY + 4],
@@ -127,7 +339,10 @@ impl Searcher {
             counter_moves: [[[Move::NONE; 64]; 64]; 2],
             cap_history: [[[0; 6]; 64]; 6],
             cont_history: vec![0i16; CONT_HIST_LEN],
+            cont_history_2: vec![0i16; CONT_HIST_LEN],
             pawn_corr: vec![[0i32; CORR_SIZE]; 2],
+            non_pawn_corr: [vec![[0i32; CORR_SIZE]; 2], vec![[0i32; CORR_SIZE]; 2]],
+            minor_corr: vec![[0i32; CORR_SIZE]; 2],
             pv_table: [[Move::NONE; MAX_PLY + 4]; MAX_PLY + 4],
             pv_len: [0; MAX_PLY + 4],
             static_eval: [-INF; MAX_PLY + 4],
@@ -157,8 +372,12 @@ impl Searcher {
         self.counter_moves = [[[Move::NONE; 64]; 64]; 2];
         self.cap_history = [[[0; 6]; 64]; 6];
         self.cont_history.fill(0);
+        self.cont_history_2.fill(0);
         for side in 0..2 {
             self.pawn_corr[side].fill(0);
+            self.non_pawn_corr[WHITE][side].fill(0);
+            self.non_pawn_corr[BLACK][side].fill(0);
+            self.minor_corr[side].fill(0);
         }
     }
 
@@ -181,18 +400,48 @@ impl Searcher {
     }
 
     #[inline(always)]
-    fn adjust_eval(&self, side: usize, pawn_hash: u64, raw_eval: i32) -> i32 {
-        let corr = self.pawn_corr[side][(pawn_hash as usize) & CORR_MASK] / CORR_GRAIN;
+    fn adjust_eval(&self, board: &Board, raw_eval: i32) -> i32 {
+        let side = board.side;
+        let cp = self.pawn_corr[side][(board.pawn_hash as usize) & CORR_MASK];
+        let cw = self.non_pawn_corr[WHITE][side][(board.non_pawn_hash[WHITE] as usize) & CORR_MASK];
+        let cb = self.non_pawn_corr[BLACK][side][(board.non_pawn_hash[BLACK] as usize) & CORR_MASK];
+        let cm = self.minor_corr[side][(board.minor_hash as usize) & CORR_MASK];
+        let corr = (cp + ((cw + cb) * 3) / 4 + (cm * 2) / 3) / CORR_GRAIN;
         (raw_eval + corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
     }
 
     #[inline(always)]
-    fn update_pawn_corr(&mut self, side: usize, pawn_hash: u64, diff: i32, depth: i32) {
+    fn update_corr_entry(entry: &mut i32, scaled_err: i32, weight: i32) {
+        let next = *entry + (scaled_err * weight) / 256 - (*entry * weight) / 1024;
+        *entry = next.clamp(-CORR_MAX, CORR_MAX);
+    }
+
+    #[inline(always)]
+    fn update_corr_history(&mut self, board: &Board, diff: i32, depth: i32) {
+        let side = board.side;
         let weight = (depth + 1).min(12);
-        let entry = &mut self.pawn_corr[side][(pawn_hash as usize) & CORR_MASK];
-        let scaled_diff = (diff * CORR_GRAIN).clamp(-CORR_MAX, CORR_MAX);
-        let new_val = (*entry * (256 - weight) + scaled_diff * weight) / 256;
-        *entry = new_val.clamp(-CORR_MAX, CORR_MAX);
+        let scaled_err = (diff * CORR_GRAIN).clamp(-CORR_MAX, CORR_MAX);
+
+        Self::update_corr_entry(
+            &mut self.pawn_corr[side][(board.pawn_hash as usize) & CORR_MASK],
+            scaled_err,
+            weight,
+        );
+        Self::update_corr_entry(
+            &mut self.non_pawn_corr[WHITE][side][(board.non_pawn_hash[WHITE] as usize) & CORR_MASK],
+            scaled_err,
+            weight,
+        );
+        Self::update_corr_entry(
+            &mut self.non_pawn_corr[BLACK][side][(board.non_pawn_hash[BLACK] as usize) & CORR_MASK],
+            scaled_err,
+            weight,
+        );
+        Self::update_corr_entry(
+            &mut self.minor_corr[side][(board.minor_hash as usize) & CORR_MASK],
+            scaled_err,
+            weight,
+        );
     }
 
     #[inline(always)]
@@ -215,19 +464,47 @@ impl Searcher {
     }
 
     #[inline(always)]
-    fn update_quiet_histories(&mut self, us: usize, cont_b: Option<usize>, mv: Move, cur_piece: usize, delta: i32) {
+    fn cont_base_for_ply2(&self, ply: usize) -> Option<usize> {
+        if ply >= 2 {
+            let p2 = self.piece_stack[ply - 2] as usize;
+            let m2 = self.move_stack[ply - 2];
+            if p2 < 6 && !m2.is_none() {
+                return Some(cont_base(p2, m2.to_sq()));
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn update_cont_slot(table: &mut [i16], base: usize, cur_piece: usize, to: usize, delta: i32) {
+        let idx = base + cur_piece * 64 + to;
+        let clamped = delta.clamp(-HISTORY_MAX, HISTORY_MAX);
+        let cur = unsafe { *table.get_unchecked(idx) } as i32;
+        let next = (cur + clamped - (cur * clamped.abs()) / HISTORY_MAX).clamp(-HISTORY_MAX, HISTORY_MAX);
+        unsafe {
+            *table.get_unchecked_mut(idx) = next as i16;
+        }
+    }
+
+    #[inline(always)]
+    fn update_quiet_histories(
+        &mut self,
+        us: usize,
+        cont_b1: Option<usize>,
+        cont_b2: Option<usize>,
+        mv: Move,
+        cur_piece: usize,
+        delta: i32,
+    ) {
         let from = mv.from_sq();
         let to = mv.to_sq();
         self.update_history(us, from, to, delta);
-        if let Some(base) = cont_b {
-            if cur_piece < 6 {
-                let idx = base + cur_piece * 64 + to;
-                let clamped = delta.clamp(-HISTORY_MAX, HISTORY_MAX);
-                let cur = unsafe { *self.cont_history.get_unchecked(idx) } as i32;
-                let next = (cur + clamped - (cur * clamped.abs()) / HISTORY_MAX).clamp(-HISTORY_MAX, HISTORY_MAX);
-                unsafe {
-                    *self.cont_history.get_unchecked_mut(idx) = next as i16;
-                }
+        if cur_piece < 6 {
+            if let Some(b1) = cont_b1 {
+                Self::update_cont_slot(&mut self.cont_history, b1, cur_piece, to, delta);
+            }
+            if let Some(b2) = cont_b2 {
+                Self::update_cont_slot(&mut self.cont_history_2, b2, cur_piece, to, delta);
             }
         }
     }
@@ -256,66 +533,49 @@ impl Searcher {
         false
     }
 
-    fn score_moves(
-        &self,
-        board: &Board,
-        list: &mut MoveList,
-        tt_move: Move,
-        ply: usize,
-        counter: Move,
-        cont_b: Option<usize>,
-    ) {
-        let k1 = self.killers[ply][0];
-        let k2 = self.killers[ply][1];
-        let us = board.side;
-        let cont_slice: Option<&[i16]> = cont_b.map(|b| &self.cont_history[b..b + CONT_HIST_STRIDE]);
+    #[inline(always)]
+    fn score_tactical(&self, board: &Board, m: Move) -> i32 {
+        let from = m.from_sq();
+        let to = m.to_sq();
+        let attacker = board.mailbox[from] as usize;
+        let victim = if m.flag() == FLAG_EN_PASSANT {
+            PAWN
+        } else {
+            board.mailbox[to] as usize
+        };
+        let vic_val = MVV_VAL[victim];
+        let att_val = MVV_VAL[attacker];
+        let promo_bonus = if m.is_promo() { MVV_VAL[m.promo_piece()] } else { 0 };
+        let ch = if victim < 6 {
+            self.cap_history[attacker][to][victim] / 16
+        } else {
+            0
+        };
 
-        for i in 0..list.len {
-            let m = list.moves[i];
-            if m == tt_move {
-                list.scores[i] = 2_000_000;
-            } else if m.is_tactical() {
-                let from = m.from_sq();
-                let to = m.to_sq();
-                let attacker = board.mailbox[from] as usize;
-                let victim = if m.flag() == FLAG_EN_PASSANT {
-                    PAWN
-                } else {
-                    board.mailbox[to] as usize
-                };
-                let vic_val = MVV_VAL[victim];
-                let att_val = MVV_VAL[attacker];
-                let promo_bonus = if m.is_promo() { MVV_VAL[m.promo_piece()] } else { 0 };
-                let ch = if victim < 6 { self.cap_history[attacker][to][victim] / 16 } else { 0 };
-
-                if m.is_promo() || vic_val >= att_val {
-                    list.scores[i] = 1_000_000 + vic_val * 10 - att_val + promo_bonus + ch;
-                } else {
-                    let s = see(board, m);
-                    if s >= 0 {
-                        list.scores[i] = 1_000_000 + s + vic_val * 4 - att_val + ch;
-                    } else {
-                        list.scores[i] = -100_000 + s + ch;
-                    }
-                }
-            } else if m == k1 {
-                list.scores[i] = 900_000;
-            } else if m == k2 {
-                list.scores[i] = 850_000;
-            } else if m == counter && !counter.is_none() {
-                list.scores[i] = 800_000;
+        if m.is_promo() || vic_val >= att_val {
+            1_000_000 + vic_val * 10 - att_val + promo_bonus + ch
+        } else {
+            let s = see(board, m);
+            if s >= 0 {
+                1_000_000 + s + vic_val * 4 - att_val + ch
             } else {
-                let from = m.from_sq();
-                let to = m.to_sq();
-                let mut sc = self.history[us][from][to];
-                if let Some(cs) = cont_slice {
-                    let pc = board.mailbox[from] as usize;
-                    if pc < 6 {
-                        sc += unsafe { *cs.get_unchecked(pc * 64 + to) } as i32;
-                    }
-                }
-                list.scores[i] = sc;
+                -100_000 + s + ch
             }
+        }
+    }
+
+    fn score_qsearch_moves(&self, board: &Board, list: &mut MoveList, tt_move: Move) {
+        let us = board.side;
+        for i in 0..list.len {
+            let m = list.get_move(i);
+            let sc = if m == tt_move {
+                2_000_000
+            } else if m.is_tactical() {
+                self.score_tactical(board, m)
+            } else {
+                self.history[us][m.from_sq()][m.to_sq()]
+            };
+            list.set_score(i, sc);
         }
     }
 
@@ -329,7 +589,7 @@ impl Searcher {
         }
         if ply >= MAX_PLY {
             let raw = evaluate_exact(board, &mut self.pawn_tt);
-            return self.adjust_eval(board.side, board.pawn_hash, raw);
+            return self.adjust_eval(board, raw);
         }
 
         let is_pv = beta - alpha > 1;
@@ -360,10 +620,10 @@ impl Searcher {
 
         if !in_check {
             stand_pat = if tt_eval != EVAL_NONE {
-                self.adjust_eval(board.side, board.pawn_hash, tt_eval)
+                self.adjust_eval(board, tt_eval)
             } else {
                 let raw = evaluate(board, &mut self.pawn_tt, alpha - 160, beta + 160);
-                self.adjust_eval(board.side, board.pawn_hash, raw)
+                self.adjust_eval(board, raw)
             };
             best_score = stand_pat;
             if stand_pat >= beta {
@@ -375,14 +635,18 @@ impl Searcher {
         }
 
         let mut list = MoveList::new();
-        generate_moves(board, &mut list, !in_check);
-        self.score_moves(board, &mut list, tt_move, ply, Move::NONE, None);
+        if in_check {
+            generate_moves(board, &mut list, false);
+        } else {
+            generate_tacticals(board, &mut list, false);
+        }
+        self.score_qsearch_moves(board, &mut list, tt_move);
 
         let mut legal_count = 0;
         let mut best_move = Move::NONE;
 
         for i in 0..list.len {
-            let m = list.pick_next(i);
+            let (m, m_score) = list.pick_next_range(i, list.len);
 
             if !in_check && !m.is_promo() && m.is_capture() {
                 let victim = if m.flag() == FLAG_EN_PASSANT {
@@ -395,7 +659,7 @@ impl Searcher {
                     continue;
                 }
                 // SEE pruning: skip losing captures in qsearch
-                if list.scores[i] < 0 {
+                if m_score < 0 {
                     continue;
                 }
             }
@@ -486,7 +750,7 @@ impl Searcher {
 
         if ply >= MAX_PLY {
             let raw = evaluate_exact(board, &mut self.pawn_tt);
-            return self.adjust_eval(board.side, board.pawn_hash, raw);
+            return self.adjust_eval(board, raw);
         }
 
         let in_check = board.in_check();
@@ -539,7 +803,7 @@ impl Searcher {
             depth -= 1;
         }
 
-        // Static evaluation (cached in TT + adjusted by pawn correction history + refined by TT score)
+        // Static evaluation (cached in TT + adjusted by multi-table corrhist + refined by TT score)
         let raw_eval;
         let corrected_eval;
         let eval;
@@ -556,7 +820,7 @@ impl Searcher {
             } else {
                 evaluate_exact(board, &mut self.pawn_tt)
             };
-            corrected_eval = self.adjust_eval(board.side, board.pawn_hash, raw_eval);
+            corrected_eval = self.adjust_eval(board, raw_eval);
             self.static_eval[ply] = corrected_eval;
             improving =
                 ply >= 2 && self.static_eval[ply - 2] != -INF && corrected_eval > self.static_eval[ply - 2];
@@ -577,8 +841,8 @@ impl Searcher {
         // Pre-loop pruning (non-PV, non-check, non-singular)
         if !in_check && !is_pv && excluded.is_none() {
             // Reverse Futility Pruning (Static Null Move Pruning)
-            if depth <= 5 && beta.abs() < MATE_THRESHOLD {
-                let rfp_margin = (if improving { 70 } else { 90 }) * depth;
+            if depth <= 6 && beta.abs() < MATE_THRESHOLD {
+                let rfp_margin = (if improving { 68 } else { 88 }) * depth;
                 if eval - rfp_margin >= beta {
                     return eval;
                 }
@@ -609,6 +873,48 @@ impl Searcher {
                     return beta;
                 }
             }
+
+            // ProbCut: if a shallow capture search strongly beats beta + margin, prune immediately
+            if depth >= 5 && beta.abs() < MATE_THRESHOLD {
+                let pc_beta = (beta + 210 - if improving { 30 } else { 0 }).min(MATE_THRESHOLD - 1);
+                let pc_depth = depth - 4;
+                if !(tt_bound != TT_NONE && tt_depth >= pc_depth && tt_score < pc_beta) {
+                    let see_thresh = (pc_beta - corrected_eval).max(1);
+                    let mut pc_list = MoveList::new();
+                    generate_tacticals(board, &mut pc_list, false);
+                    for i in 0..pc_list.len {
+                        let m = pc_list.get_move(i);
+                        pc_list.set_score(i, self.score_tactical(board, m));
+                    }
+                    for i in 0..pc_list.len {
+                        let (m, m_score) = pc_list.pick_next_range(i, pc_list.len);
+                        if m_score < 0 {
+                            break;
+                        }
+                        if !m.is_promo() && see(board, m) < see_thresh {
+                            continue;
+                        }
+                        let att = board.mailbox[m.from_sq()] as usize;
+                        if !board.make_move(m) {
+                            continue;
+                        }
+                        self.move_stack[ply] = m;
+                        self.piece_stack[ply] = att as u8;
+                        let mut score = -self.quiesce(board, -pc_beta, -pc_beta + 1, ply + 1);
+                        if score >= pc_beta && !self.stopped {
+                            score = -self.negamax(board, pc_depth, -pc_beta, -pc_beta + 1, ply + 1, true);
+                        }
+                        board.unmake_move();
+                        if self.stopped {
+                            return 0;
+                        }
+                        if score >= pc_beta {
+                            self.tt.store(board.hash, pc_depth, score, raw_eval, TT_LOWER, m, ply);
+                            return score;
+                        }
+                    }
+                }
+            }
         }
 
         let prev_move = if ply > 0 { self.move_stack[ply - 1] } else { Move::NONE };
@@ -617,15 +923,14 @@ impl Searcher {
         } else {
             Move::NONE
         };
-        let cont_b = self.cont_base_for_ply(ply);
 
-        let mut list = MoveList::new();
-        generate_moves(board, &mut list, false);
-        self.score_moves(board, &mut list, tt_move, ply, counter_move, cont_b);
+        let k1 = self.killers[ply][0];
+        let k2 = self.killers[ply][1];
+        let mut picker = MovePicker::new(tt_move, k1, k2, counter_move);
 
-        let mut quiets = [(Move::NONE, NO_PIECE); MAX_MOVES];
+        let mut quiets = [const { MaybeUninit::<(Move, u8)>::uninit() }; 64];
         let mut quiet_count = 0usize;
-        let mut captures = [(0usize, 0usize, 0usize); MAX_MOVES]; // (attacker, to, victim)
+        let mut captures = [const { MaybeUninit::<(u8, u8, u8)>::uninit() }; 64]; // (attacker, to, victim)
         let mut cap_count = 0usize;
 
         let mut best_score = -INF;
@@ -635,13 +940,10 @@ impl Searcher {
         const FUTILITY_MARGINS: [i32; 4] = [0, 110, 220, 340];
         let can_futility = !in_check && !is_pv && depth <= 3 && alpha.abs() < MATE_THRESHOLD;
 
-        let k1 = self.killers[ply][0];
-        let k2 = self.killers[ply][1];
         let lmr = lmr_table();
         let us = board.side;
 
-        for i in 0..list.len {
-            let m = list.pick_next(i);
+        while let Some((m, move_score, is_bad_cap)) = picker.next(board, self, ply) {
             if m == excluded {
                 continue;
             }
@@ -658,23 +960,23 @@ impl Searcher {
 
             // Main-search low-depth pruning
             if !is_root && !is_pv && !in_check && legal_moves > 0 && depth <= 4 {
-                // Late Move Pruning (LMP)
-                let lmp_limit = if improving {
-                    (5 + depth * depth) as usize
-                } else {
-                    (3 + depth * depth) as usize
-                };
-                if is_quiet
-                    && depth <= 3
-                    && quiet_count >= lmp_limit
-                    && m != k1
-                    && m != k2
-                    && m != counter_move
-                {
-                    continue;
+                if is_quiet && m != tt_move && m != k1 && m != k2 && m != counter_move {
+                    // Late Move Pruning (LMP)
+                    let lmp_limit = if improving {
+                        (5 + depth * depth) as usize
+                    } else {
+                        (3 + depth * depth) as usize
+                    };
+                    if depth <= 3 && quiet_count >= lmp_limit {
+                        continue;
+                    }
+                    // Quiet History Pruning for strongly negative late quiets
+                    if depth <= 3 && move_score < -3500 * depth {
+                        continue;
+                    }
                 }
                 // Main-search SEE pruning for losing captures
-                if is_capture && !is_promo && list.scores[i] < 0 && see(board, m) < -65 * depth {
+                if is_capture && !is_promo && is_bad_cap && see(board, m) < -65 * depth {
                     continue;
                 }
             }
@@ -733,11 +1035,15 @@ impl Searcher {
             }
 
             if is_quiet {
-                quiets[quiet_count] = (m, attacker_before as u8);
-                quiet_count += 1;
+                if quiet_count < 64 {
+                    quiets[quiet_count].write((m, attacker_before as u8));
+                    quiet_count += 1;
+                }
             } else if is_capture && victim_before < 6 {
-                captures[cap_count] = (attacker_before, m.to_sq(), victim_before);
-                cap_count += 1;
+                if cap_count < 64 {
+                    captures[cap_count].write((attacker_before as u8, m.to_sq() as u8, victim_before as u8));
+                    cap_count += 1;
+                }
             }
 
             let root_nodes_before = if is_root { self.nodes } else { 0 };
@@ -763,17 +1069,26 @@ impl Searcher {
                     if !improving {
                         r += 1;
                     }
-                    if m == k1 || m == k2 || m == counter_move {
+                    let is_special_quiet = m == k1 || m == k2 || m == counter_move;
+                    if is_special_quiet {
                         r -= 1;
                     }
-                    let mut h = self.history[us][m.from_sq()][m.to_sq()];
-                    if let Some(base) = cont_b {
+                    let h = if is_special_quiet || m == tt_move {
+                        let mut v = self.history[us][m.from_sq()][m.to_sq()];
                         if attacker_before < 6 {
-                            h += unsafe { *self.cont_history.get_unchecked(base + attacker_before * 64 + m.to_sq()) }
-                                as i32;
+                            let idx = attacker_before * 64 + m.to_sq();
+                            if let Some(b1) = self.cont_base_for_ply(ply) {
+                                v += unsafe { *self.cont_history.get_unchecked(b1 + idx) } as i32;
+                            }
+                            if let Some(b2) = self.cont_base_for_ply2(ply) {
+                                v += unsafe { *self.cont_history_2.get_unchecked(b2 + idx) } as i32;
+                            }
                         }
-                    }
-                    r -= (h / 6000).clamp(-2, 2);
+                        v
+                    } else {
+                        move_score
+                    };
+                    r -= (h / 7500).clamp(-2, 2);
                     reduction = r.clamp(0, (next_depth - 1).max(0));
                 }
 
@@ -826,16 +1141,18 @@ impl Searcher {
                             if !prev_move.is_none() {
                                 self.counter_moves[us ^ 1][prev_move.from_sq()][prev_move.to_sq()] = m;
                             }
-                            self.update_quiet_histories(us, cont_b, m, attacker_before, bonus);
+                            let cont_b1 = self.cont_base_for_ply(ply);
+                            let cont_b2 = self.cont_base_for_ply2(ply);
+                            self.update_quiet_histories(us, cont_b1, cont_b2, m, attacker_before, bonus);
                             for q in 0..(quiet_count.saturating_sub(1)) {
-                                let (qm, qpc) = quiets[q];
-                                self.update_quiet_histories(us, cont_b, qm, qpc as usize, -bonus);
+                                let (qm, qpc) = unsafe { quiets[q].assume_init() };
+                                self.update_quiet_histories(us, cont_b1, cont_b2, qm, qpc as usize, -bonus);
                             }
                         } else if is_capture && victim_before < 6 {
                             self.update_cap_history(attacker_before, m.to_sq(), victim_before, bonus);
                             for c in 0..(cap_count.saturating_sub(1)) {
-                                let (att, to_sq, vic) = captures[c];
-                                self.update_cap_history(att, to_sq, vic, -bonus);
+                                let (att, to_sq, vic) = unsafe { captures[c].assume_init() };
+                                self.update_cap_history(att as usize, to_sq as usize, vic as usize, -bonus);
                             }
                         }
                         break;
@@ -860,7 +1177,7 @@ impl Searcher {
                 TT_EXACT
             };
 
-            // Update Pawn Correction History on quiet/non-tactical resolved nodes (depth >= 2)
+            // Update Multi-Table Correction History on quiet/non-tactical resolved nodes (depth >= 2)
             if depth >= 2
                 && !in_check
                 && raw_eval != EVAL_NONE
@@ -870,7 +1187,7 @@ impl Searcher {
                     || (bound == TT_LOWER && best_score > corrected_eval)
                     || (bound == TT_UPPER && best_score < corrected_eval))
             {
-                self.update_pawn_corr(us, board.pawn_hash, best_score - raw_eval, depth);
+                self.update_corr_history(board, best_score - corrected_eval, depth);
             }
 
             self.tt
@@ -996,7 +1313,7 @@ impl Searcher {
         let mut first_legal = Move::NONE;
         let mut legal_count = 0usize;
         for i in 0..root_list.len {
-            let m = root_list.moves[i];
+            let m = root_list.get_move(i);
             if board.make_move(m) {
                 if first_legal.is_none() {
                     first_legal = m;

@@ -2,6 +2,13 @@
 .gitignore
 .env
 .env.*
+.venv-nnue
+engines
+/nnue
+!engine-rs/nnue
+!engine-rs/nnue/ketmon.nnue
+*.data
+ketmon-*-baseline.exe
 node_modules
 engine-rs/target
 engine-rs/target-staging

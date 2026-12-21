@@ -22,15 +22,15 @@ fn least_valuable_attacker(board: &Board, attackers: u64, side: usize) -> Option
     None
 }
 
-/// Exact material exchange score (centipawns) of playing `mv` on `board`.
+/// Exact material exchange score (centipawns) of playing `mv` (tactical or quiet) on `board`.
 pub fn see(board: &Board, mv: Move) -> i32 {
-    if !mv.is_tactical() {
+    let flag = mv.flag();
+    if flag == FLAG_CASTLE_KING || flag == FLAG_CASTLE_QUEEN {
         return 0;
     }
 
     let from = mv.from_sq();
     let to = mv.to_sq();
-    let flag = mv.flag();
 
     let moved = board.mailbox[from] as usize;
     let captured = if flag == FLAG_EN_PASSANT {

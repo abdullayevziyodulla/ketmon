@@ -3,6 +3,8 @@ FROM rust:1-alpine AS builder
 RUN apk add --no-cache musl-dev
 WORKDIR /build
 COPY engine-rs/Cargo.toml ./Cargo.toml
+COPY engine-rs/build.rs ./build.rs
+COPY engine-rs/nnue ./nnue
 COPY engine-rs/src ./src
 RUN if [ "$(uname -m)" = "x86_64" ]; then RUSTFLAGS="-C target-cpu=x86-64-v2" cargo build --release; else cargo build --release; fi
 
