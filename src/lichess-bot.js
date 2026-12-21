@@ -464,12 +464,23 @@ async function runBot() {
           }
 
           const effOverhead = skipExternalHttp ? Math.min(MOVE_OVERHEAD_MS, 60) : MOVE_OVERHEAD_MS;
-          const wtime = Math.max(40, (state.wtime || 60000) - effOverhead);
-          const btime = Math.max(40, (state.btime || 60000) - effOverhead);
+          const rawW = state.wtime ?? 60000;
+          const rawB = state.btime ?? 60000;
           const winc = state.winc || 0;
           const binc = state.binc || 0;
 
-          const { move, info } = await engine.findBestMove(initialFen, moves, { wtime, btime, winc, binc });
+          // Guard against unlimited / correspondence games where Lichess sends 2147483647ms (~24 days!)
+          const isUnlimited = rawW > 3_600_000 || rawB > 3_600_000;
+          const searchOpts = isUnlimited
+            ? { movetime: 2500 }
+            : {
+                wtime: Math.max(40, rawW - effOverhead),
+                btime: Math.max(40, rawB - effOverhead),
+                winc,
+                binc,
+              };
+
+          const { move, info } = await engine.findBestMove(initialFen, moves, searchOpts);
           if (!move || move === '0000') return;
 
           const moveRes = await apiFetch(`/api/bot/game/${gameId}/move/${move}`, { method: 'POST' });
