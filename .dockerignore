@@ -8,6 +8,8 @@ engines
 !engine-rs/nnue
 !engine-rs/nnue/ketmon.nnue
 *.data
+*.zst
+gen2_shards
 ketmon-*-baseline.exe
 node_modules
 engine-rs/target

@@ -219,10 +219,12 @@ class MultiFileDataset:
         self.cum = np.cumsum([0] + self.lengths)
         self.in_ram = total_bytes <= int(max_ram_gb * (1024**3))
         if self.in_ram:
-            if len(self.mmaps) == 1:
-                self.data = np.array(self.mmaps[0], copy=True)
-            else:
-                self.data = np.concatenate([np.array(m, copy=True) for m in self.mmaps])
+            self.data = np.empty(self.total, dtype=BULLET_DTYPE)
+            off = 0
+            for m, cnt in zip(self.mmaps, self.lengths):
+                self.data[off : off + cnt] = m
+                off += cnt
+            self.mmaps = []
         else:
             self.data = None
 
@@ -313,7 +315,8 @@ def main():
         train_batches = 0
 
         if ds.in_ram:
-            perm = np.random.permutation(train_n)
+            perm = np.arange(train_n, dtype=np.int32)
+            np.random.shuffle(perm)
             for b_lo in range(0, train_n, args.batch_size):
                 idx = perm[b_lo : b_lo + args.batch_size]
                 if len(idx) < 64:

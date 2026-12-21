@@ -5,6 +5,8 @@ engine-rs/target-staging/
 engines/
 .venv-nnue/
 *.data
+*.zst
+gen2_shards/
 ketmon-*-baseline.exe
 *.log
 .DS_Store

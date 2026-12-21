@@ -588,7 +588,7 @@ async function runBot() {
     let rateLimitUntil = 0;
     let lastChallengeSentAt = 0;
     let consecutive429s = 0;
-    const MIN_CHALLENGE_GAP_MS = 50_000; // Lichess-polite: >= 50s between outgoing challenges
+    const MIN_CHALLENGE_GAP_MS = 45_000; // Lichess-polite: >= 45s between outgoing challenges
 
     tryMatchmake = async () => {
       if (activeGames.size >= MAX_CONCURRENT_GAMES || pendingOutgoingChallenge) return;
@@ -662,7 +662,7 @@ async function runBot() {
       }
     };
     setTimeout(tryMatchmake, 10000);
-    setInterval(tryMatchmake, 30000);
+    setInterval(tryMatchmake, 10000);
   }
 
   // Main Lichess event stream loop (with automatic reconnect)
