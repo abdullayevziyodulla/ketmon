@@ -180,7 +180,7 @@ pub fn run_uci_loop() {
                         let _ = io::stdout().flush();
                     }
                     WorkerCmd::Eval => {
-                        let sc = evaluate(&board, &mut eval_pawn_tt, -INF, INF);
+                        let sc = evaluate(&mut board, &mut eval_pawn_tt, -INF, INF);
                         println!("Static eval (side to move): {} cp", sc);
                         let _ = io::stdout().flush();
                     }

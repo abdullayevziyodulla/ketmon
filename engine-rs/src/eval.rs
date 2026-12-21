@@ -167,18 +167,18 @@ fn chebyshev_dist(a: usize, b: usize) -> i32 {
 }
 
 #[inline(always)]
-pub fn evaluate_exact(board: &Board, pawn_tt: &mut PawnTable) -> i32 {
+pub fn evaluate_exact(board: &mut Board, pawn_tt: &mut PawnTable) -> i32 {
     evaluate_inner(board, pawn_tt, -INF, INF, false)
 }
 
 #[inline(always)]
-pub fn evaluate(board: &Board, pawn_tt: &mut PawnTable, alpha: i32, beta: i32) -> i32 {
+pub fn evaluate(board: &mut Board, pawn_tt: &mut PawnTable, alpha: i32, beta: i32) -> i32 {
     evaluate_inner(board, pawn_tt, alpha, beta, true)
 }
 
 #[inline(always)]
 #[cfg(has_nnue)]
-fn evaluate_inner(board: &Board, _pawn_tt: &mut PawnTable, _alpha: i32, _beta: i32, _allow_lazy: bool) -> i32 {
+fn evaluate_inner(board: &mut Board, _pawn_tt: &mut PawnTable, _alpha: i32, _beta: i32, _allow_lazy: bool) -> i32 {
     let mut score = board.evaluate_nnue();
     if board.halfmove >= 14 && board.halfmove < 100 {
         score = (score * (100 - board.halfmove as i32)) / 100;
@@ -187,7 +187,7 @@ fn evaluate_inner(board: &Board, _pawn_tt: &mut PawnTable, _alpha: i32, _beta: i
 }
 
 #[cfg(not(has_nnue))]
-fn evaluate_inner(board: &Board, pawn_tt: &mut PawnTable, alpha: i32, beta: i32, allow_lazy: bool) -> i32 {
+fn evaluate_inner(board: &mut Board, pawn_tt: &mut PawnTable, alpha: i32, beta: i32, allow_lazy: bool) -> i32 {
     // === PASS 1: O(1) Incremental Material + PeSTO + Bishop Pair ===
     let mut mg = board.mg;
     let mut eg = board.eg;

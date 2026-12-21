@@ -54,6 +54,8 @@ pub struct Board {
     #[cfg(has_nnue)]
     pub nnue_stack: Vec<crate::nnue::Accumulator>,
     #[cfg(has_nnue)]
+    pub nnue_dirty: Vec<crate::nnue::DirtyOp>,
+    #[cfg(has_nnue)]
     pub nnue_ply: usize,
 }
 
@@ -84,6 +86,8 @@ impl Board {
             history: Vec::with_capacity(1024),
             #[cfg(has_nnue)]
             nnue_stack: vec![crate::nnue::Accumulator::default(); MAX_PLY + 128],
+            #[cfg(has_nnue)]
+            nnue_dirty: vec![crate::nnue::DirtyOp::clean(); MAX_PLY + 128],
             #[cfg(has_nnue)]
             nnue_ply: 0,
         }
@@ -278,6 +282,7 @@ impl Board {
             let mut acc = crate::nnue::Accumulator::default();
             crate::nnue::refresh(self, &mut acc);
             self.nnue_stack[0] = acc;
+            self.nnue_dirty[0] = crate::nnue::DirtyOp::clean();
         }
         Ok(())
     }
@@ -510,43 +515,35 @@ impl Board {
             let next_ply = self.nnue_ply + 1;
             if next_ply >= self.nnue_stack.len() {
                 self.nnue_stack.resize(next_ply + 64, crate::nnue::Accumulator::default());
+                self.nnue_dirty.resize(next_ply + 64, crate::nnue::DirtyOp::clean());
             }
-            let (left, right) = self.nnue_stack.split_at_mut(next_ply);
-            let src = &left[self.nnue_ply];
-            let dst = &mut right[0];
-            match flag {
+            let op = match flag {
                 FLAG_QUIET | FLAG_DOUBLE_PAWN => {
-                    crate::nnue::copy_sub_add(src, dst, us, moved, from, to);
+                    crate::nnue::DirtyOp::sub_add(us, moved, from, moved, to)
                 }
                 FLAG_CASTLE_KING => {
-                    crate::nnue::copy_castle(src, dst, us, from, to, from + 3, from + 1);
+                    crate::nnue::DirtyOp::castle(us, from, to, from + 3, from + 1)
                 }
                 FLAG_CASTLE_QUEEN => {
-                    crate::nnue::copy_castle(src, dst, us, from, to, from - 4, from - 1);
+                    crate::nnue::DirtyOp::castle(us, from, to, from - 4, from - 1)
                 }
-                FLAG_CAPTURE => {
-                    crate::nnue::copy_sub_sub_add(
-                        src,
-                        dst,
-                        us,
-                        moved,
-                        from,
-                        moved,
-                        to,
-                        them,
-                        captured as usize,
-                        to,
-                    );
-                }
+                FLAG_CAPTURE => crate::nnue::DirtyOp::sub_sub_add(
+                    us,
+                    moved,
+                    from,
+                    moved,
+                    to,
+                    them,
+                    captured as usize,
+                    to,
+                ),
                 FLAG_EN_PASSANT => {
                     let cap_sq = if us == WHITE { to - 8 } else { to + 8 };
-                    crate::nnue::copy_sub_sub_add(src, dst, us, PAWN, from, PAWN, to, them, PAWN, cap_sq);
+                    crate::nnue::DirtyOp::sub_sub_add(us, PAWN, from, PAWN, to, them, PAWN, cap_sq)
                 }
                 _ => {
                     if captured != NO_PIECE {
-                        crate::nnue::copy_sub_sub_add(
-                            src,
-                            dst,
+                        crate::nnue::DirtyOp::sub_sub_add(
                             us,
                             PAWN,
                             from,
@@ -555,12 +552,13 @@ impl Board {
                             them,
                             captured as usize,
                             to,
-                        );
+                        )
                     } else {
-                        crate::nnue::copy_sub_add_promo(src, dst, us, from, mv.promo_piece(), to);
+                        crate::nnue::DirtyOp::sub_add(us, PAWN, from, mv.promo_piece(), to)
                     }
                 }
-            }
+            };
+            self.nnue_dirty[next_ply] = op;
             self.nnue_ply = next_ply;
         }
 
@@ -568,8 +566,31 @@ impl Board {
     }
 
     #[cfg(has_nnue)]
+    #[inline]
+    pub fn ensure_nnue_clean(&mut self) {
+        let cur = self.nnue_ply;
+        if self.nnue_dirty[cur].kind == 0 {
+            return;
+        }
+        let Some(net) = crate::nnue::network() else {
+            return;
+        };
+        let mut clean = cur;
+        while clean > 0 && self.nnue_dirty[clean].kind != 0 {
+            clean -= 1;
+        }
+        for ply in (clean + 1)..=cur {
+            let op = self.nnue_dirty[ply];
+            let (left, right) = self.nnue_stack.split_at_mut(ply);
+            crate::nnue::apply_dirty(net, &left[ply - 1], &mut right[0], op);
+            self.nnue_dirty[ply].kind = 0;
+        }
+    }
+
+    #[cfg(has_nnue)]
     #[inline(always)]
-    pub fn evaluate_nnue(&self) -> i32 {
+    pub fn evaluate_nnue(&mut self) -> i32 {
+        self.ensure_nnue_clean();
         crate::nnue::evaluate_acc(
             &self.nnue_stack[self.nnue_ply],
             self.side,

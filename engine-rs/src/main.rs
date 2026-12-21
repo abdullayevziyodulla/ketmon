@@ -382,7 +382,7 @@ mod tests {
         }
         for b in 0..nnue::OUTPUT_BUCKETS {
             for h in 0..(nnue::HIDDEN_SIZE * 2) {
-                net.out_weights[b][h] = (((h * 13 + b * 7) % 81) as i16) - 40;
+                net.out_weights[b][h] = (((h * 13 + b * 7) % 997) as i16) - 498;
             }
         }
 
@@ -398,14 +398,18 @@ mod tests {
         nnue::refresh_with(&net, &bw, &mut acc_w);
         nnue::refresh_with(&net, &bb, &mut acc_b);
 
-        assert_eq!(
-            nnue::evaluate_acc_with(&net, &acc_w, types::WHITE, bw.occ().count_ones() as usize),
-            nnue::evaluate_acc_with(&net, &acc_b, types::BLACK, bb.occ().count_ones() as usize)
-        );
+        let eval_w = nnue::evaluate_acc_with(&net, &acc_w, types::WHITE, bw.occ().count_ones() as usize);
+        let eval_b = nnue::evaluate_acc_with(&net, &acc_b, types::BLACK, bb.occ().count_ones() as usize);
+        let scalar_w = nnue::evaluate_acc_scalar(&net, &acc_w, types::WHITE, bw.occ().count_ones() as usize);
+        let scalar_b = nnue::evaluate_acc_scalar(&net, &acc_b, types::BLACK, bb.occ().count_ones() as usize);
+        assert_eq!(eval_w, eval_b);
+        assert_eq!(eval_w, scalar_w, "SIMD eval diverged from scalar (W)");
+        assert_eq!(eval_b, scalar_b, "SIMD eval diverged from scalar (B)");
 
-        // When embedded ketmon.nnue is present, verify incremental accumulator matches full refresh across plies
+        // When embedded ketmon.nnue is present, verify lazy incremental accumulator + SIMD matches full refresh + scalar
         #[cfg(has_nnue)]
         {
+            let embedded = nnue::network().unwrap();
             let mut b = Board::new();
             b.load_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")
                 .unwrap();
@@ -414,9 +418,12 @@ mod tests {
             for i in 0..list.len {
                 let m = list.get_move(i);
                 if b.make_move(m) {
+                    let simd_sc = b.evaluate_nnue();
                     let mut fresh = nnue::Accumulator::default();
                     nnue::refresh(&b, &mut fresh);
                     assert_eq!(b.nnue_stack[b.nnue_ply].sides, fresh.sides, "NNUE mismatch after {}", m.to_uci());
+                    let scalar_sc = nnue::evaluate_acc_scalar(embedded, &fresh, b.side, b.occ().count_ones() as usize);
+                    assert_eq!(simd_sc, scalar_sc, "SIMD vs scalar mismatch after {}", m.to_uci());
                     b.unmake_move();
                 }
             }

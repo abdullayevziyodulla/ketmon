@@ -841,8 +841,8 @@ impl Searcher {
         // Pre-loop pruning (non-PV, non-check, non-singular)
         if !in_check && !is_pv && excluded.is_none() {
             // Reverse Futility Pruning (Static Null Move Pruning)
-            if depth <= 6 && beta.abs() < MATE_THRESHOLD {
-                let rfp_margin = (if improving { 68 } else { 88 }) * depth;
+            if depth <= 7 && beta.abs() < MATE_THRESHOLD {
+                let rfp_margin = (if improving { 66 } else { 86 }) * depth;
                 if eval - rfp_margin >= beta {
                     return eval;
                 }
@@ -850,7 +850,7 @@ impl Searcher {
 
             // Razoring at shallow depth when far below alpha
             if depth <= 2 && alpha.abs() < MATE_THRESHOLD {
-                if eval + 260 * depth <= alpha {
+                if eval + 250 * depth <= alpha {
                     let q = self.quiesce(board, alpha, beta, ply);
                     if q <= alpha {
                         return q;
@@ -860,7 +860,7 @@ impl Searcher {
 
             // Null Move Pruning
             if allow_null && depth >= 3 && eval >= beta && board.has_non_pawn_material(board.side) {
-                let r = 2 + depth / 4 + ((eval - beta) / 200).min(2);
+                let r = 3 + depth / 3 + ((eval - beta) / 180).min(3);
                 self.move_stack[ply] = Move::NONE;
                 self.piece_stack[ply] = NO_PIECE;
                 board.make_null_move();
@@ -963,15 +963,16 @@ impl Searcher {
                 if is_quiet && m != tt_move && m != k1 && m != k2 && m != counter_move {
                     // Late Move Pruning (LMP)
                     let lmp_limit = if improving {
-                        (5 + depth * depth) as usize
+                        (4 + depth * depth) as usize
                     } else {
-                        (3 + depth * depth) as usize
+                        (2 + depth * depth) as usize
                     };
-                    if depth <= 3 && quiet_count >= lmp_limit {
+                    if quiet_count >= lmp_limit {
                         continue;
                     }
                     // Quiet History Pruning for strongly negative late quiets
-                    if depth <= 3 && move_score < -3500 * depth {
+                    let hist_limit = if improving { -3600 * depth } else { -2600 * depth };
+                    if move_score < hist_limit {
                         continue;
                     }
                 }
@@ -981,7 +982,7 @@ impl Searcher {
                 }
             }
 
-            // Singular Extension & Multi-Cut at depth >= 7
+            // Singular Extension, Multi-Cut & Negative Extension at depth >= 7
             let mut extension = 0i32;
             if !is_root
                 && excluded.is_none()
@@ -1004,6 +1005,8 @@ impl Searcher {
                     extension = 1;
                 } else if singular_beta >= beta {
                     return singular_beta; // Multi-Cut pruning
+                } else if tt_score >= beta {
+                    extension = -1; // Negative extension when non-singular above beta
                 }
             }
 
@@ -1226,21 +1229,21 @@ impl Searcher {
                     return (soft, hard.max(soft));
                 }
             }
-            let default_mtg = if my_inc == 0 { 52.0 } else { 30.0 };
+            let default_mtg = if my_inc == 0 { 44.0 } else { 26.0 };
             let mtg = opts.movestogo.map(|m| m.max(1) as f64).unwrap_or(default_mtg);
             let move_num = board.fullmove.max(1);
             let phase_factor = if move_num <= 6 {
-                0.35
+                0.50
             } else if move_num <= 10 {
-                0.65
+                0.78
             } else {
                 1.0
             };
-            let base = ((mt as f64) / mtg + (my_inc as f64) * 0.68) * phase_factor;
+            let base = ((mt as f64) / mtg + (my_inc as f64) * 0.75) * phase_factor;
             let max_frac = if mt < 15000 { 0.25 } else { 0.42 };
             let hard_cap = (mt.saturating_sub(200) as f64).min((mt as f64) * max_frac).max(20.0);
-            let hard = (base * 2.2).min(hard_cap).max(20.0) as u64;
-            let soft = (base * 0.85).min((hard as f64) * 0.72).max(12.0) as u64;
+            let hard = (base * 2.5).min(hard_cap).max(20.0) as u64;
+            let soft = (base * 0.88).min((hard as f64) * 0.72).max(12.0) as u64;
             return (soft, hard);
         }
         if opts.depth.is_some() || opts.max_nodes.is_some() {
@@ -1367,8 +1370,8 @@ impl Searcher {
                 self.root_excluded_len = 0;
                 let score;
 
-                if depth >= 5 && best_score.abs() < MATE_THRESHOLD {
-                    let mut delta = 24;
+                if depth >= 4 && best_score.abs() < MATE_THRESHOLD {
+                    let mut delta = 16;
                     let mut alpha = (best_score - delta).max(-INF);
                     let mut beta = (best_score + delta).min(INF);
                     let mut s;
@@ -1378,15 +1381,16 @@ impl Searcher {
                             break;
                         }
                         if s <= alpha {
+                            beta = (alpha + beta) / 2;
                             alpha = (alpha - delta).max(-INF);
-                            delta *= 2;
+                            delta += delta / 2 + 4;
                         } else if s >= beta {
                             beta = (beta + delta).min(INF);
-                            delta *= 2;
+                            delta += delta / 2 + 4;
                         } else {
                             break;
                         }
-                        if delta > 1000 {
+                        if delta > 800 {
                             alpha = -INF;
                             beta = INF;
                         }
@@ -1442,20 +1446,27 @@ impl Searcher {
                     }
                 }
 
-                if smart_tm && depth >= 6 {
+                if smart_tm && depth >= 5 {
                     let bm_nodes = self.root_nodes[best_move.from_sq()][best_move.to_sq()];
                     let node_frac = (bm_nodes as f64) / (self.nodes.max(1) as f64);
-                    // Gentle early-stop on dominant moves (saves clock + Fly.io CPU burst credits);
-                    // extend on unstable moves or sudden score drops to dodge tactical blunders.
-                    let mut scale = (1.35 - node_frac * 0.60).clamp(0.75, 1.25);
-                    if bm_stability >= 4 && node_frac > 0.72 {
-                        scale *= 0.88;
-                    } else if bm_stability == 0 {
-                        scale *= 1.22;
-                    }
-                    if depth >= 7 && (prev_best_score - best_score) >= 35 && best_score.abs() < MATE_THRESHOLD {
-                        scale *= 1.30;
-                    }
+                    // Viridithas/Stockfish-style node-fraction + stability + eval-drop time scaling:
+                    // bank time on obvious moves, invest up to 1.85x on unstable / sharp positions.
+                    const BM_STAB: [f64; 6] = [1.28, 1.10, 0.98, 0.90, 0.83, 0.76];
+                    let node_mul = (1.50 - node_frac) * 1.30;
+                    let stab_mul = BM_STAB[(bm_stability as usize).min(5)];
+                    let drop = prev_best_score - best_score;
+                    let drop_mul = if depth >= 6 && best_score.abs() < MATE_THRESHOLD {
+                        if drop >= 60 {
+                            1.35
+                        } else if drop >= 25 {
+                            1.18
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        1.0
+                    };
+                    let scale = (node_mul * stab_mul * drop_mul).clamp(0.48, 1.85);
                     let dynamic_soft = ((self.soft_limit_ms as f64) * scale)
                         .min((self.hard_limit_ms as f64) * 0.92)
                         .max(10.0) as u64;
