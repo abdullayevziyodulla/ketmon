@@ -541,11 +541,11 @@ async function runBot() {
     const perfKey = CMD_BULLET ? 'bullet' : 'blitz';
     const clocks = CMD_BULLET_ALL
       ? [
-          [30, 0],  // 1/2+0 HyperBullet (fastest Lichess BOT API allows)
           [60, 0],  // 1+0 Bullet
           [60, 1],  // 1+1 Bullet
-          [120, 0], // 2+0 Bullet
           [120, 1], // 2+1 Bullet
+          [120, 0], // 2+0 Bullet
+          [30, 0],  // 1/2+0 HyperBullet (fastest Lichess BOT API allows)
         ]
       : CMD_BULLET_ZERO
       ? [
@@ -575,11 +575,14 @@ async function runBot() {
     );
     let clockIdx = 0;
     let rateLimitUntil = 0;
+    let lastChallengeSentAt = 0;
     let consecutive429s = 0;
+    const MIN_CHALLENGE_GAP_MS = 50_000; // Lichess-polite: >= 50s between outgoing challenges
 
     tryMatchmake = async () => {
       if (activeGames.size >= MAX_CONCURRENT_GAMES || pendingOutgoingChallenge) return;
-      if (Date.now() < rateLimitUntil) return;
+      const nowCheck = Date.now();
+      if (nowCheck < rateLimitUntil || nowCheck - lastChallengeSentAt < MIN_CHALLENGE_GAP_MS) return;
       try {
         const bots = await fetchOnlineBots(180);
         const myPerf = account.perfs?.[perfKey];
@@ -620,34 +623,35 @@ async function runBot() {
 
         const pickRating = pick.perfs?.[perfKey]?.rating || '?';
         console.log(`[Matchmake] Trying ${pick.username} (${pickRating} ${perfKey}) — ${limitSec / 60}+${incSec} rated`);
+        lastChallengeSentAt = Date.now();
         const chId = await sendChallenge(pick.username, !CASUAL_MODE, limitSec, incSec);
         if (chId === 'RATE_LIMITED') {
           pendingOutgoingChallenge = false;
           consecutive429s++;
-          const backoffSec = consecutive429s === 1 ? 70 : consecutive429s === 2 ? 180 : 300;
+          const backoffSec = consecutive429s === 1 ? 900 : 1800; // 15 min -> 30 min so lockout clears cleanly
           rateLimitUntil = Date.now() + backoffSec * 1000;
-          console.log(`[Matchmake] Lichess 429 rate limit (#${consecutive429s}) — pausing outgoing challenges for ${backoffSec}s`);
-          setTimeout(tryMatchmake, backoffSec * 1000 + 500);
+          console.log(
+            `[Matchmake] Lichess 429 rate limit (#${consecutive429s}) — pausing outgoing challenges for ${Math.round(backoffSec / 60)} min`
+          );
+          setTimeout(tryMatchmake, backoffSec * 1000 + 1000);
         } else if (!chId) {
           pendingOutgoingChallenge = false;
-          setTimeout(tryMatchmake, 6000);
         } else {
           consecutive429s = 0;
-          // Cancel unanswered challenge after 14s so we move on cleanly
+          // Cancel unanswered challenge after 20s so we move on cleanly
           setTimeout(async () => {
             if (pendingOutgoingChallenge && activeGames.size < MAX_CONCURRENT_GAMES) {
               await cancelChallenge(chId);
               pendingOutgoingChallenge = false;
-              setTimeout(tryMatchmake, 4000);
             }
-          }, 14000);
+          }, 20000);
         }
       } catch (err) {
         console.error('[Matchmake] Error:', err.message);
       }
     };
-    setTimeout(tryMatchmake, 1500);
-    setInterval(tryMatchmake, 20000);
+    setTimeout(tryMatchmake, 10000);
+    setInterval(tryMatchmake, 30000);
   }
 
   // Main Lichess event stream loop (with automatic reconnect)
@@ -692,9 +696,6 @@ async function runBot() {
             );
           }
           pendingOutgoingChallenge = false;
-          if (tryMatchmake && activeGames.size < MAX_CONCURRENT_GAMES && ev.type === 'challengeDeclined') {
-            setTimeout(tryMatchmake, 2500);
-          }
         } else if (ev.type === 'gameStart') {
           const gameId = ev.game?.gameId || ev.game?.id;
           if (gameId) playGame(gameId);
