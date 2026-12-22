@@ -332,7 +332,10 @@ async function sendChallenge(username, rated = !CASUAL_MODE, limitSec = 180, inc
   });
   if (!res.ok) {
     const txt = await res.text();
-    console.log(`[Matchmake] Challenge to ${username} declined/failed (${res.status}): ${txt.slice(0, 140)}`);
+    const retryAfter = res.headers.get('retry-after');
+    console.log(
+      `[Matchmake] Challenge to ${username} declined/failed (${res.status}${retryAfter ? `, retry-after=${retryAfter}s` : ''}): ${txt.slice(0, 140)}`
+    );
     return res.status === 429 ? 'RATE_LIMITED' : null;
   }
   const data = await res.json().catch(() => ({}));

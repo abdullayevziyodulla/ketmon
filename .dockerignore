@@ -10,6 +10,7 @@ engines
 *.data
 *.zst
 gen2_shards
+gen3_shards
 ketmon-*-baseline.exe
 node_modules
 engine-rs/target

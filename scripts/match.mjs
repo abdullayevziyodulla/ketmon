@@ -10,15 +10,19 @@ try {
   // ignore if OS disallows changing priority
 }
 
-const [oldBin, newBin, gamesArg = '20', baseMsArg = '2000', incMsArg = '50', concArg = '1'] = process.argv.slice(2);
+const [oldBin, newBin, gamesArg = '20', baseMsArg = '2000', incMsArg = '50', concArg = '1', oldEloArg = '0'] =
+  process.argv.slice(2);
 if (!oldBin || !newBin) {
-  console.error('Usage: node scripts/match.mjs <old_bin> <new_bin> [games=20] [base_ms=2000] [inc_ms=50] [concurrency=1]');
+  console.error(
+    'Usage: node scripts/match.mjs <old_bin> <new_bin> [games=20] [base_ms=2000] [inc_ms=50] [concurrency=1] [old_uci_elo=0]'
+  );
   process.exit(1);
 }
 
 const BASE_MS = parseInt(baseMsArg, 10);
 const INC_MS = parseInt(incMsArg, 10);
 const CONCURRENCY = Math.max(1, parseInt(concArg, 10) || 1);
+const OLD_UCI_ELO = parseInt(oldEloArg, 10) || 0;
 
 // Diverse balanced opening book lines (played from both colors per pair)
 const OPENINGS = [
@@ -44,7 +48,7 @@ const OPENINGS = [
   ['g1f3', 'g8f6', 'g2g3', 'd7d5', 'f1g2', 'c7c6'], // Reti
 ];
 
-function startEngine(binPath) {
+function startEngine(binPath, uciElo = 0) {
   const child = spawn(binPath, [], { stdio: ['pipe', 'pipe', 'ignore'] });
   try {
     if (child.pid) os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL);
@@ -75,8 +79,13 @@ function startEngine(binPath) {
     async init() {
       send('uci');
       await waitFor((l) => l === 'uciok');
+      send('setoption name Threads value 1');
       send('setoption name Hash value 32');
       send('setoption name OwnBook value false');
+      if (uciElo > 0) {
+        send('setoption name UCI_LimitStrength value true');
+        send(`setoption name UCI_Elo value ${uciElo}`);
+      }
       send('isready');
       await waitFor((l) => l === 'readyok');
     },
@@ -155,11 +164,13 @@ const workers = Math.min(CONCURRENCY, Math.max(1, pairs));
 let newW = 0, newL = 0, newD = 0;
 let nextPair = 0;
 let completedPairs = 0;
-console.log(`Match: NEW vs OLD | ${pairs * 2} games | TC: ${BASE_MS}ms + ${INC_MS}ms | Workers: ${workers}`);
+console.log(
+  `Match: NEW vs OLD${OLD_UCI_ELO > 0 ? ` (UCI_Elo=${OLD_UCI_ELO})` : ''} | ${pairs * 2} games | TC: ${BASE_MS}ms + ${INC_MS}ms | Workers: ${workers}`
+);
 
 async function runWorker() {
-  const eOld = startEngine(oldBin);
-  const eNew = startEngine(newBin);
+  const eOld = startEngine(oldBin, OLD_UCI_ELO);
+  const eNew = startEngine(newBin, 0);
   await eOld.init();
   await eNew.init();
 
