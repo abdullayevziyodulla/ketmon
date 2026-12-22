@@ -11,9 +11,11 @@ use crate::movegen::perft;
 use crate::search::{SearchOptions, Searcher};
 use crate::types::{INF, START_FEN};
 
-#[cfg(all(has_nnue, nnue_b8))]
+#[cfg(all(has_nnue, nnue_pairwise))]
+pub const ENGINE_NAME: &str = "Ketmon 5.0 NNUE Pairwise";
+#[cfg(all(has_nnue, not(nnue_pairwise), nnue_b8))]
 pub const ENGINE_NAME: &str = "Ketmon 4.0 NNUE Gen3";
-#[cfg(all(has_nnue, not(nnue_b8)))]
+#[cfg(all(has_nnue, not(nnue_pairwise), not(nnue_b8)))]
 pub const ENGINE_NAME: &str = "Ketmon 3.0 NNUE";
 #[cfg(not(has_nnue))]
 pub const ENGINE_NAME: &str = "Ketmon 2.2";
@@ -23,8 +25,10 @@ enum WorkerCmd {
     IsReady,
     NewGame,
     SetHash(usize),
+    SetThreads(usize),
     SetOwnBook(bool),
     SetMultiPv(usize),
+    SetParam(String, i32),
     Position(String, Vec<String>),
     Go(SearchOptions),
     DebugBoard,
@@ -147,13 +151,19 @@ pub fn run_uci_loop() {
                         searcher.clear();
                     }
                     WorkerCmd::SetHash(mb) => {
-                        searcher.tt.resize(mb);
+                        searcher.resize_tt(mb);
+                    }
+                    WorkerCmd::SetThreads(n) => {
+                        searcher.set_threads(n);
                     }
                     WorkerCmd::SetOwnBook(v) => {
                         searcher.own_book = v;
                     }
                     WorkerCmd::SetMultiPv(n) => {
                         searcher.multi_pv = n.clamp(1, 16);
+                    }
+                    WorkerCmd::SetParam(name, val) => {
+                        searcher.set_param(&name, val);
                     }
                     WorkerCmd::Position(fen, moves) => {
                         if let Err(e) = board.load_fen(&fen) {
@@ -210,7 +220,8 @@ pub fn run_uci_loop() {
             "uci" => {
                 println!("id name {}", ENGINE_NAME);
                 println!("id author {}", ENGINE_AUTHOR);
-                println!("option name Hash type spin default 64 min 1 max 1024");
+                println!("option name Hash type spin default 64 min 1 max 4096");
+                println!("option name Threads type spin default 1 min 1 max 64");
                 println!("option name OwnBook type check default true");
                 println!("option name MultiPV type spin default 1 min 1 max 16");
                 println!("uciok");
@@ -234,12 +245,18 @@ pub fn run_uci_loop() {
                         if let Ok(mb) = val.parse::<usize>() {
                             let _ = tx.send(WorkerCmd::SetHash(mb));
                         }
+                    } else if name == "threads" {
+                        if let Ok(n) = val.parse::<usize>() {
+                            let _ = tx.send(WorkerCmd::SetThreads(n));
+                        }
                     } else if name == "ownbook" {
                         let _ = tx.send(WorkerCmd::SetOwnBook(val.eq_ignore_ascii_case("true")));
                     } else if name == "multipv" {
                         if let Ok(n) = val.parse::<usize>() {
                             let _ = tx.send(WorkerCmd::SetMultiPv(n));
                         }
+                    } else if let Ok(v) = val.parse::<i32>() {
+                        let _ = tx.send(WorkerCmd::SetParam(name, v));
                     }
                 }
             }

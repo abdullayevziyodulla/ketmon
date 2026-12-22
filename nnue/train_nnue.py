@@ -13,7 +13,9 @@ i32 output biases, and automatic logistic WDL scale calibration (`--eval-scale a
 import argparse
 import math
 import os
+import queue
 import struct
+import threading
 import time
 import numpy as np
 import torch
@@ -132,11 +134,14 @@ def fit_optimal_eval_scale(sample_records: np.ndarray) -> float:
 
 
 class KetmonNNUE(nn.Module):
-    def __init__(self, hidden: int = 768, buckets: int = 8, king_buckets: int = 8):
+    def __init__(self, hidden: int = 768, buckets: int = 8, king_buckets: int = 8, pairwise: bool = False):
         super().__init__()
         self.hidden = hidden
         self.buckets = buckets
         self.king_buckets = king_buckets
+        self.pairwise = pairwise
+        self.out_per_side = hidden // 2 if pairwise else hidden
+        self.out_total = self.out_per_side * 2
         self.input_size = BASE_INPUT_SIZE * king_buckets
 
         self.ft = nn.EmbeddingBag(self.input_size, hidden, mode="sum", sparse=False)
@@ -151,11 +156,11 @@ class KetmonNNUE(nn.Module):
             nn.init.normal_(self.ft.weight, mean=0.0, std=1.0 / math.sqrt(32.0))
 
         self.ft_bias = nn.Parameter(torch.zeros(hidden))
-        self.out_w = nn.Parameter(torch.empty(buckets, hidden * 2))
+        self.out_w = nn.Parameter(torch.empty(buckets, self.out_total))
         self.out_b = nn.Parameter(torch.zeros(buckets))
 
         nn.init.zeros_(self.ft_bias)
-        nn.init.normal_(self.out_w, mean=0.0, std=1.0 / math.sqrt(hidden * 2))
+        nn.init.normal_(self.out_w, mean=0.0, std=1.0 / math.sqrt(self.out_total))
         nn.init.zeros_(self.out_b)
 
     def forward(self, stm_feat, ntm_feat, offsets, buckets):
@@ -166,8 +171,15 @@ class KetmonNNUE(nn.Module):
             stm_acc = self.ft(stm_feat, offsets) + self.ft_bias
             ntm_acc = self.ft(ntm_feat, offsets) + self.ft_bias
 
-        stm_act = torch.clamp(stm_acc, 0.0, 1.0).square()
-        ntm_act = torch.clamp(ntm_acc, 0.0, 1.0).square()
+        stm_c = torch.clamp(stm_acc, 0.0, 1.0)
+        ntm_c = torch.clamp(ntm_acc, 0.0, 1.0)
+        if self.pairwise:
+            half = self.out_per_side
+            stm_act = stm_c[:, :half] * stm_c[:, half:]
+            ntm_act = ntm_c[:, :half] * ntm_c[:, half:]
+        else:
+            stm_act = stm_c.square()
+            ntm_act = ntm_c.square()
         h = torch.cat([stm_act, ntm_act], dim=1)
         if self.buckets == 1:
             return (h * self.out_w[0]).sum(dim=1) + self.out_b[0]
@@ -205,7 +217,20 @@ def export_quantized(model: KetmonNNUE, out_path: str, eval_scale: float):
         out_w = torch.round(model.out_w.detach().cpu() * QB).clamp(-511, 511).to(torch.int16).numpy()
         out_b = torch.round(model.out_b.detach().cpu() * (QA * QB)).to(torch.int32).numpy()
 
-    if model.king_buckets > 1:
+    if model.pairwise:
+        magic = b"KTNNUE04"
+        header = struct.pack(
+            "<8sIIiiiHH",
+            magic,
+            model.input_size,
+            model.hidden,
+            QA,
+            QB,
+            int(round(eval_scale)),
+            model.buckets,
+            model.king_buckets,
+        )
+    elif model.king_buckets > 1:
         magic = b"KTNNUE03"
         header = struct.pack(
             "<8sIIiiiHH",
@@ -243,12 +268,15 @@ def export_quantized(model: KetmonNNUE, out_path: str, eval_scale: float):
     return ft_w, ft_b, out_w, out_b, size
 
 
-def eval_quantized_reference(ft_w, ft_b, out_w, out_b, stm_feat, ntm_feat, offsets, buckets, eval_scale: float):
+def eval_quantized_reference(
+    ft_w, ft_b, out_w, out_b, stm_feat, ntm_feat, offsets, buckets, eval_scale: float, pairwise: bool = False
+):
     """Exact mirror of Rust's quantized forward pass for verification."""
     n = len(offsets)
     ends = np.append(offsets[1:], len(stm_feat))
     preds = np.empty(n, dtype=np.int32)
     h = ft_b.shape[0]
+    half = h // 2 if pairwise else h
     scale_i = int(round(eval_scale))
     for i in range(n):
         s_idx = stm_feat[offsets[i] : ends[i]]
@@ -258,8 +286,12 @@ def eval_quantized_reference(ft_w, ft_b, out_w, out_b, stm_feat, ntm_feat, offse
         acc_n = ft_b.astype(np.int32) + ft_w[n_idx].sum(axis=0, dtype=np.int32)
         vs = np.clip(acc_s, 0, QA)
         vn = np.clip(acc_n, 0, QA)
-        sum_s = int((vs * vs * out_w[b, :h].astype(np.int32)).sum(dtype=np.int64))
-        sum_n = int((vn * vn * out_w[b, h:].astype(np.int32)).sum(dtype=np.int64))
+        if pairwise:
+            sum_s = int((vs[:half] * vs[half:] * out_w[b, :half].astype(np.int32)).sum(dtype=np.int64))
+            sum_n = int((vn[:half] * vn[half:] * out_w[b, half:].astype(np.int32)).sum(dtype=np.int64))
+        else:
+            sum_s = int((vs * vs * out_w[b, :h].astype(np.int32)).sum(dtype=np.int64))
+            sum_n = int((vn * vn * out_w[b, h:].astype(np.int32)).sum(dtype=np.int64))
         out = (sum_s + sum_n) // QA + int(out_b[b])
         preds[i] = int((out * scale_i) // (QA * QB))
     return preds
@@ -315,10 +347,12 @@ def main():
     parser.add_argument("--hidden", type=int, default=768, choices=[256, 384, 512, 768, 1024], help="Hidden layer width")
     parser.add_argument("--buckets", type=int, default=8, choices=[1, 8], help="Output material buckets (1 or 8)")
     parser.add_argument("--king-buckets", type=int, default=8, choices=[1, 8], help="Input king buckets (1=Gen1/2, 8=Gen3 HM)")
+    parser.add_argument("--pairwise", action="store_true", help="Use Pairwise CReLU multiplication (KTNNUE04)")
     parser.add_argument("--epochs", type=int, default=10, help="Number of training epochs")
     parser.add_argument("--batch-size", type=int, default=16384, help="Training batch size")
-    parser.add_argument("--lr", type=float, default=1.2e-3, help="Initial learning rate")
-    parser.add_argument("--weight-decay", type=float, default=5e-5, help="AdamW weight decay")
+    parser.add_argument("--lr", type=float, default=1.0e-3, help="Peak learning rate")
+    parser.add_argument("--weight-decay", type=float, default=1e-4, help="AdamW weight decay for base/output weights")
+    parser.add_argument("--ft-wd", type=float, default=2e-3, help="Stronger AdamW weight decay on king-bucket residual ft weights")
     parser.add_argument("--eval-scale", default="auto", help="WDL logistic scale in cp, or 'auto'")
     parser.add_argument("--wdl-weight", type=float, default=0.30, help="Blend weight on game WDL (0=eval only, 1=WDL only)")
     parser.add_argument("--val-size", type=int, default=131072, help="Validation set size (tail of dataset)")
@@ -345,15 +379,16 @@ def main():
     else:
         eval_scale = float(args.eval_scale)
 
+    act_tag = f"Pairwise({args.hidden // 2})" if args.pairwise else "SCReLU"
     arch_tag = (
-        f"(768x{args.king_buckets} HM+Fact -> {args.hidden})x2 -> {args.buckets}"
+        f"(768x{args.king_buckets} HM+Fact -> {args.hidden})x2 -> {act_tag} -> {args.buckets}"
         if args.king_buckets > 1
-        else f"(768 -> {args.hidden})x2 -> {args.buckets}"
+        else f"(768 -> {args.hidden})x2 -> {act_tag} -> {args.buckets}"
     )
-    print(f"=== Ketmon NNUE Trainer {arch_tag} SCReLU ===")
+    print(f"=== Ketmon NNUE Trainer {arch_tag} ===")
     print(
         f"Device: {device}" + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else "")
-        + f" | scale={eval_scale:.0f} cp | wdl_weight={args.wdl_weight:.2f} | wd={args.weight_decay:.1e}"
+        + f" | scale={eval_scale:.0f} cp | wdl_weight={args.wdl_weight:.2f} | wd={args.weight_decay:.1e} | ft_wd={args.ft_wd:.1e}"
     )
     print(
         f"Dataset: {len(args.data)} file(s) | Total: {ds.total:,} | Train: {train_n:,} | Val: {val_n:,} "
@@ -371,9 +406,30 @@ def main():
     val_wdl_t = torch.from_numpy(val_wdl).to(device)
     val_target = (1.0 - args.wdl_weight) * val_eval_prob + args.wdl_weight * val_wdl_t
 
-    model = KetmonNNUE(args.hidden, args.buckets, args.king_buckets).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=args.lr * 0.01)
+    model = KetmonNNUE(args.hidden, args.buckets, args.king_buckets, pairwise=args.pairwise).to(device)
+    if args.king_buckets > 1:
+        param_groups = [
+            {"params": [model.ft.weight], "weight_decay": args.ft_wd},
+            {"params": [model.ft_base.weight, model.out_w], "weight_decay": args.weight_decay},
+            {"params": [model.ft_bias, model.out_b], "weight_decay": 0.0},
+        ]
+    else:
+        param_groups = [
+            {"params": [model.ft.weight, model.out_w], "weight_decay": args.weight_decay},
+            {"params": [model.ft_bias, model.out_b], "weight_decay": 0.0},
+        ]
+    optimizer = torch.optim.AdamW(param_groups, lr=args.lr)
+    steps_per_epoch = max(1, train_n // args.batch_size)
+    total_steps = max(1, steps_per_epoch * args.epochs)
+    warmup_steps = max(1, int(total_steps * 0.02))
+
+    def lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        prog = min(1.0, float(step - warmup_steps) / float(max(1, total_steps - warmup_steps)))
+        return 0.01 + 0.99 * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
     best_val_loss = float("inf")
     best_state = None
@@ -409,41 +465,74 @@ def main():
                 loss = torch.mean((pred - target).square())
                 loss.backward()
                 optimizer.step()
+                scheduler.step()
                 model.clamp_for_quantization()
 
                 train_loss_sum += float(loss.item())
                 train_batches += 1
         else:
             num_chunks = (train_n + superbatch - 1) // superbatch
-            for c_idx in np.random.permutation(num_chunks):
-                lo = int(c_idx * superbatch)
-                hi = int(min(lo + superbatch, train_n))
-                chunk = ds.slice(lo, hi)
-                np.random.shuffle(chunk)
-                for b_lo in range(0, len(chunk), args.batch_size):
-                    sub = chunk[b_lo : b_lo + args.batch_size]
-                    if len(sub) < 64:
-                        continue
-                    s_f, n_f, off, bkt, sc, wdl = unpack_bullet_chunk(sub, args.buckets, args.king_buckets)
-                    s_t = torch.from_numpy(s_f).to(device, non_blocking=True)
-                    n_t = torch.from_numpy(n_f).to(device, non_blocking=True)
-                    o_t = torch.from_numpy(off).to(device, non_blocking=True)
-                    b_t = torch.from_numpy(bkt).to(device, non_blocking=True)
-                    sc_t = torch.from_numpy(sc).to(device, non_blocking=True)
-                    wdl_t = torch.from_numpy(wdl).to(device, non_blocking=True)
+            chunk_order = np.random.permutation(num_chunks)
+            q = queue.Queue(maxsize=4)
+            err_box = []
 
-                    target = (1.0 - args.wdl_weight) * torch.sigmoid(sc_t / eval_scale) + args.wdl_weight * wdl_t
-                    optimizer.zero_grad(set_to_none=True)
-                    pred = torch.sigmoid(model(s_t, n_t, o_t, b_t))
-                    loss = torch.mean((pred - target).square())
-                    loss.backward()
-                    optimizer.step()
-                    model.clamp_for_quantization()
+            def producer():
+                try:
+                    for c_idx in chunk_order:
+                        lo = int(c_idx * superbatch)
+                        hi = int(min(lo + superbatch, train_n))
+                        chunk = ds.slice(lo, hi)
+                        np.random.shuffle(chunk)
+                        for b_lo in range(0, len(chunk), args.batch_size):
+                            sub = chunk[b_lo : b_lo + args.batch_size]
+                            if len(sub) < 64:
+                                continue
+                            s_f, n_f, off, bkt, sc, wdl = unpack_bullet_chunk(sub, args.buckets, args.king_buckets)
+                            q.put(
+                                (
+                                    torch.from_numpy(s_f),
+                                    torch.from_numpy(n_f),
+                                    torch.from_numpy(off),
+                                    torch.from_numpy(bkt),
+                                    torch.from_numpy(sc),
+                                    torch.from_numpy(wdl),
+                                )
+                            )
+                except Exception as exc:
+                    err_box.append(exc)
+                finally:
+                    q.put(None)
 
-                    train_loss_sum += float(loss.item())
-                    train_batches += 1
+            t_prod = threading.Thread(target=producer, daemon=True)
+            t_prod.start()
 
-        scheduler.step()
+            while True:
+                item = q.get()
+                if item is None:
+                    break
+                s_h, n_h, o_h, b_h, sc_h, wdl_h = item
+                s_t = s_h.to(device, non_blocking=True)
+                n_t = n_h.to(device, non_blocking=True)
+                o_t = o_h.to(device, non_blocking=True)
+                b_t = b_h.to(device, non_blocking=True)
+                sc_t = sc_h.to(device, non_blocking=True)
+                wdl_t = wdl_h.to(device, non_blocking=True)
+
+                target = (1.0 - args.wdl_weight) * torch.sigmoid(sc_t / eval_scale) + args.wdl_weight * wdl_t
+                optimizer.zero_grad(set_to_none=True)
+                pred = torch.sigmoid(model(s_t, n_t, o_t, b_t))
+                loss = torch.mean((pred - target).square())
+                loss.backward()
+                optimizer.step()
+                scheduler.step()
+                model.clamp_for_quantization()
+
+                train_loss_sum += float(loss.item())
+                train_batches += 1
+
+            t_prod.join()
+            if err_box:
+                raise err_box[0]
 
         model.eval()
         with torch.no_grad():
@@ -485,14 +574,16 @@ def main():
             .numpy()
             * eval_scale
         )
-    quant_cp = eval_quantized_reference(ft_w, ft_b, out_w, out_b, s_f, n_f, off, bkt, eval_scale)
+    quant_cp = eval_quantized_reference(
+        ft_w, ft_b, out_w, out_b, s_f, n_f, off, bkt, eval_scale, pairwise=args.pairwise
+    )
     mae = float(np.mean(np.abs(float_cp - quant_cp)))
     max_err = float(np.max(np.abs(float_cp - quant_cp)))
 
     total_dt = time.time() - t_start
     print(
         f"\nTraining complete in {total_dt:.1f}s! Best val_loss={best_val_loss:.6f}"
-        f"\nExported: {args.out} ({out_size:,} bytes, hidden={args.hidden}, buckets={args.buckets}, kbuckets={args.king_buckets}, scale={eval_scale:.0f}cp)"
+        f"\nExported: {args.out} ({out_size:,} bytes, hidden={args.hidden}, buckets={args.buckets}, kbuckets={args.king_buckets}, pairwise={args.pairwise}, scale={eval_scale:.0f}cp)"
         f"\nQuantization error vs float: MAE={mae:.2f} cp, Max={max_err:.2f} cp"
     )
 

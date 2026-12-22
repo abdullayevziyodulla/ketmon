@@ -383,7 +383,7 @@ mod tests {
             }
         }
         for b in 0..nnue::OUTPUT_BUCKETS {
-            for h in 0..(nnue::HIDDEN_SIZE * 2) {
+            for h in 0..nnue::OUT_TOTAL {
                 net.out_weights[b][h] = (((h * 13 + b * 7) % 997) as i16) - 498;
             }
         }

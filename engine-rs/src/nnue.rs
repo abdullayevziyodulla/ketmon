@@ -34,12 +34,20 @@ pub const OUTPUT_BUCKETS: usize = 8;
 #[cfg(not(nnue_b8))]
 pub const OUTPUT_BUCKETS: usize = 1;
 
+#[cfg(nnue_pairwise)]
+pub const PAIRWISE: bool = true;
+#[cfg(not(nnue_pairwise))]
+pub const PAIRWISE: bool = false;
+
+pub const OUT_PER_SIDE: usize = if PAIRWISE { HIDDEN_SIZE / 2 } else { HIDDEN_SIZE };
+pub const OUT_TOTAL: usize = OUT_PER_SIDE * 2;
+
 pub const QA: i32 = 255;
 pub const QB: i32 = 256;
 pub const EVAL_SCALE: i32 = 220;
 const HEADER_SIZE: usize = 32;
 const EXPECTED_FILE_BYTES: usize = HEADER_SIZE
-    + (INPUT_SIZE * HIDDEN_SIZE + HIDDEN_SIZE + OUTPUT_BUCKETS * HIDDEN_SIZE * 2) * 2
+    + (INPUT_SIZE * HIDDEN_SIZE + HIDDEN_SIZE + OUTPUT_BUCKETS * OUT_TOTAL) * 2
     + OUTPUT_BUCKETS * 4;
 
 /// 8 horizontally-symmetric King Buckets (indexed by perspective-relative king square `0..63`):
@@ -282,7 +290,7 @@ impl FinnyTable {
 pub struct Network {
     pub ft_weights: [[i16; HIDDEN_SIZE]; INPUT_SIZE],
     pub ft_bias: [i16; HIDDEN_SIZE],
-    pub out_weights: [[i16; HIDDEN_SIZE * 2]; OUTPUT_BUCKETS],
+    pub out_weights: [[i16; OUT_TOTAL]; OUTPUT_BUCKETS],
     pub out_bias: [i32; OUTPUT_BUCKETS],
     pub eval_scale: i32,
 }
@@ -292,16 +300,17 @@ impl Network {
         assert_eq!(
             bytes.len(),
             EXPECTED_FILE_BYTES,
-            "Invalid ketmon.nnue size: got {} expected {} (hidden={}, buckets={}, kbuckets={})",
+            "Invalid ketmon.nnue size: got {} expected {} (hidden={}, buckets={}, kbuckets={}, pairwise={})",
             bytes.len(),
             EXPECTED_FILE_BYTES,
             HIDDEN_SIZE,
             OUTPUT_BUCKETS,
-            KING_BUCKETS
+            KING_BUCKETS,
+            PAIRWISE
         );
         let magic = &bytes[0..8];
         assert!(
-            magic == b"KTNNUE01" || magic == b"KTNNUE02" || magic == b"KTNNUE03",
+            magic == b"KTNNUE01" || magic == b"KTNNUE02" || magic == b"KTNNUE03" || magic == b"KTNNUE04",
             "Invalid ketmon.nnue magic header"
         );
 
@@ -337,7 +346,7 @@ impl Network {
             off += 2;
         }
         for b in 0..OUTPUT_BUCKETS {
-            for h in 0..(HIDDEN_SIZE * 2) {
+            for h in 0..OUT_TOTAL {
                 net.out_weights[b][h] = read_i16(off);
                 off += 2;
             }
@@ -422,7 +431,7 @@ pub const fn feature_idx(
 
 #[cfg(target_arch = "x86_64")]
 mod simd_x86 {
-    use super::{HIDDEN_SIZE, QA};
+    use super::{HIDDEN_SIZE, OUT_PER_SIDE, QA};
     use std::arch::x86_64::*;
 
     #[target_feature(enable = "avx2")]
@@ -686,6 +695,124 @@ mod simd_x86 {
         let total_r = hsum_i32_sse2(sum_r_us) + hsum_i32_sse2(sum_r_th);
         (total_q << 2) + total_r
     }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn eval_pairwise_avx2(
+        us: &[i16; HIDDEN_SIZE],
+        them: &[i16; HIDDEN_SIZE],
+        w_us: &[i16],
+        w_them: &[i16],
+    ) -> i64 {
+        let zero = _mm256_setzero_si256();
+        let v_qa = _mm256_set1_epi16(QA as i16);
+        let mask3 = _mm256_set1_epi16(3);
+
+        let mut sum_q_us = _mm256_setzero_si256();
+        let mut sum_r_us = _mm256_setzero_si256();
+        let mut sum_q_th = _mm256_setzero_si256();
+        let mut sum_r_th = _mm256_setzero_si256();
+
+        let up = us.as_ptr();
+        let tp = them.as_ptr();
+        let wu = w_us.as_ptr();
+        let wt = w_them.as_ptr();
+
+        let mut i = 0;
+        while i < OUT_PER_SIDE {
+            let vu0 = _mm256_min_epi16(
+                _mm256_max_epi16(_mm256_loadu_si256(up.add(i) as *const __m256i), zero),
+                v_qa,
+            );
+            let vu1 = _mm256_min_epi16(
+                _mm256_max_epi16(_mm256_loadu_si256(up.add(i + OUT_PER_SIDE) as *const __m256i), zero),
+                v_qa,
+            );
+            let w0 = _mm256_loadu_si256(wu.add(i) as *const __m256i);
+            let qu = _mm256_mullo_epi16(vu0, _mm256_srai_epi16(w0, 2));
+            let ru = _mm256_mullo_epi16(vu0, _mm256_and_si256(w0, mask3));
+            sum_q_us = _mm256_add_epi32(sum_q_us, _mm256_madd_epi16(qu, vu1));
+            sum_r_us = _mm256_add_epi32(sum_r_us, _mm256_madd_epi16(ru, vu1));
+
+            let vt0 = _mm256_min_epi16(
+                _mm256_max_epi16(_mm256_loadu_si256(tp.add(i) as *const __m256i), zero),
+                v_qa,
+            );
+            let vt1 = _mm256_min_epi16(
+                _mm256_max_epi16(_mm256_loadu_si256(tp.add(i + OUT_PER_SIDE) as *const __m256i), zero),
+                v_qa,
+            );
+            let w1 = _mm256_loadu_si256(wt.add(i) as *const __m256i);
+            let qt = _mm256_mullo_epi16(vt0, _mm256_srai_epi16(w1, 2));
+            let rt = _mm256_mullo_epi16(vt0, _mm256_and_si256(w1, mask3));
+            sum_q_th = _mm256_add_epi32(sum_q_th, _mm256_madd_epi16(qt, vt1));
+            sum_r_th = _mm256_add_epi32(sum_r_th, _mm256_madd_epi16(rt, vt1));
+
+            i += 16;
+        }
+
+        let total_q = hsum_i32_avx2(sum_q_us) + hsum_i32_avx2(sum_q_th);
+        let total_r = hsum_i32_avx2(sum_r_us) + hsum_i32_avx2(sum_r_th);
+        (total_q << 2) + total_r
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub unsafe fn eval_pairwise_sse2(
+        us: &[i16; HIDDEN_SIZE],
+        them: &[i16; HIDDEN_SIZE],
+        w_us: &[i16],
+        w_them: &[i16],
+    ) -> i64 {
+        let zero = _mm_setzero_si128();
+        let v_qa = _mm_set1_epi16(QA as i16);
+        let mask3 = _mm_set1_epi16(3);
+
+        let mut sum_q_us = _mm_setzero_si128();
+        let mut sum_r_us = _mm_setzero_si128();
+        let mut sum_q_th = _mm_setzero_si128();
+        let mut sum_r_th = _mm_setzero_si128();
+
+        let up = us.as_ptr();
+        let tp = them.as_ptr();
+        let wu = w_us.as_ptr();
+        let wt = w_them.as_ptr();
+
+        let mut i = 0;
+        while i < OUT_PER_SIDE {
+            let vu0 = _mm_min_epi16(
+                _mm_max_epi16(_mm_loadu_si128(up.add(i) as *const __m128i), zero),
+                v_qa,
+            );
+            let vu1 = _mm_min_epi16(
+                _mm_max_epi16(_mm_loadu_si128(up.add(i + OUT_PER_SIDE) as *const __m128i), zero),
+                v_qa,
+            );
+            let w0 = _mm_loadu_si128(wu.add(i) as *const __m128i);
+            let qu = _mm_mullo_epi16(vu0, _mm_srai_epi16(w0, 2));
+            let ru = _mm_mullo_epi16(vu0, _mm_and_si128(w0, mask3));
+            sum_q_us = _mm_add_epi32(sum_q_us, _mm_madd_epi16(qu, vu1));
+            sum_r_us = _mm_add_epi32(sum_r_us, _mm_madd_epi16(ru, vu1));
+
+            let vt0 = _mm_min_epi16(
+                _mm_max_epi16(_mm_loadu_si128(tp.add(i) as *const __m128i), zero),
+                v_qa,
+            );
+            let vt1 = _mm_min_epi16(
+                _mm_max_epi16(_mm_loadu_si128(tp.add(i + OUT_PER_SIDE) as *const __m128i), zero),
+                v_qa,
+            );
+            let w1 = _mm_loadu_si128(wt.add(i) as *const __m128i);
+            let qt = _mm_mullo_epi16(vt0, _mm_srai_epi16(w1, 2));
+            let rt = _mm_mullo_epi16(vt0, _mm_and_si128(w1, mask3));
+            sum_q_th = _mm_add_epi32(sum_q_th, _mm_madd_epi16(qt, vt1));
+            sum_r_th = _mm_add_epi32(sum_r_th, _mm_madd_epi16(rt, vt1));
+
+            i += 8;
+        }
+
+        let total_q = hsum_i32_sse2(sum_q_us) + hsum_i32_sse2(sum_q_th);
+        let total_r = hsum_i32_sse2(sum_r_us) + hsum_i32_sse2(sum_r_th);
+        (total_q << 2) + total_r
+    }
 }
 
 #[inline(always)]
@@ -887,28 +1014,46 @@ pub fn apply_dirty_side(
     let _ = use_avx2;
 }
 
-/// Portable scalar reference SCReLU evaluation (used on non-x86_64 and in SIMD bit-exactness tests).
+/// Portable scalar reference SCReLU / Pairwise evaluation (used on non-x86_64 and in SIMD bit-exactness tests).
 #[inline]
 pub fn evaluate_acc_scalar(net: &Network, acc: &Accumulator, stm: usize, piece_count: usize) -> i32 {
     let bucket = output_bucket(piece_count);
     let us = &acc.sides[stm];
     let them = &acc.sides[stm ^ 1];
-    let w_us = &net.out_weights[bucket][0..HIDDEN_SIZE];
-    let w_them = &net.out_weights[bucket][HIDDEN_SIZE..HIDDEN_SIZE * 2];
+    let w_us = &net.out_weights[bucket][0..OUT_PER_SIDE];
+    let w_them = &net.out_weights[bucket][OUT_PER_SIDE..OUT_TOTAL];
 
     let mut total: i64 = 0;
-    for chunk in 0..(HIDDEN_SIZE / 32) {
-        let base = chunk * 32;
-        let mut s_us: i32 = 0;
-        let mut s_them: i32 = 0;
-        for j in 0..32 {
-            let idx = base + j;
-            let vu = us[idx].clamp(0, QA as i16) as i32;
-            let vt = them[idx].clamp(0, QA as i16) as i32;
-            s_us += (vu * (w_us[idx] as i32)) * vu;
-            s_them += (vt * (w_them[idx] as i32)) * vt;
+    if PAIRWISE {
+        for chunk in 0..(OUT_PER_SIDE / 32) {
+            let base = chunk * 32;
+            let mut s_us: i32 = 0;
+            let mut s_them: i32 = 0;
+            for j in 0..32 {
+                let idx = base + j;
+                let vu0 = us[idx].clamp(0, QA as i16) as i32;
+                let vu1 = us[idx + OUT_PER_SIDE].clamp(0, QA as i16) as i32;
+                let vt0 = them[idx].clamp(0, QA as i16) as i32;
+                let vt1 = them[idx + OUT_PER_SIDE].clamp(0, QA as i16) as i32;
+                s_us += (vu0 * (w_us[idx] as i32)) * vu1;
+                s_them += (vt0 * (w_them[idx] as i32)) * vt1;
+            }
+            total += (s_us as i64) + (s_them as i64);
         }
-        total += (s_us as i64) + (s_them as i64);
+    } else {
+        for chunk in 0..(OUT_PER_SIDE / 32) {
+            let base = chunk * 32;
+            let mut s_us: i32 = 0;
+            let mut s_them: i32 = 0;
+            for j in 0..32 {
+                let idx = base + j;
+                let vu = us[idx].clamp(0, QA as i16) as i32;
+                let vt = them[idx].clamp(0, QA as i16) as i32;
+                s_us += (vu * (w_us[idx] as i32)) * vu;
+                s_them += (vt * (w_them[idx] as i32)) * vt;
+            }
+            total += (s_us as i64) + (s_them as i64);
+        }
     }
 
     let out = total / (QA as i64) + (net.out_bias[bucket] as i64);
@@ -931,9 +1076,15 @@ pub fn evaluate_acc_with(net: &Network, acc: &Accumulator, stm: usize, piece_cou
 
     #[cfg(target_arch = "x86_64")]
     {
-        let w_us = &net.out_weights[bucket][0..HIDDEN_SIZE];
-        let w_th = &net.out_weights[bucket][HIDDEN_SIZE..HIDDEN_SIZE * 2];
-        let total = if has_avx2() {
+        let w_us = &net.out_weights[bucket][0..OUT_PER_SIDE];
+        let w_th = &net.out_weights[bucket][OUT_PER_SIDE..OUT_TOTAL];
+        let total = if PAIRWISE {
+            if has_avx2() {
+                unsafe { simd_x86::eval_pairwise_avx2(us, them, w_us, w_th) }
+            } else {
+                unsafe { simd_x86::eval_pairwise_sse2(us, them, w_us, w_th) }
+            }
+        } else if has_avx2() {
             unsafe { simd_x86::eval_screlu_avx2(us, them, w_us, w_th) }
         } else {
             unsafe { simd_x86::eval_screlu_sse2(us, them, w_us, w_th) }

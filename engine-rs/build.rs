@@ -10,6 +10,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(nnue_h1024)");
     println!("cargo:rustc-check-cfg=cfg(nnue_b8)");
     println!("cargo:rustc-check-cfg=cfg(nnue_kb8)");
+    println!("cargo:rustc-check-cfg=cfg(nnue_pairwise)");
     println!("cargo:rerun-if-changed=nnue/ketmon.nnue");
 
     let path = Path::new("nnue/ketmon.nnue");
@@ -24,7 +25,7 @@ fn main() {
 
     let magic = &header[0..8];
     assert!(
-        magic == b"KTNNUE01" || magic == b"KTNNUE02" || magic == b"KTNNUE03",
+        magic == b"KTNNUE01" || magic == b"KTNNUE02" || magic == b"KTNNUE03" || magic == b"KTNNUE04",
         "Unknown ketmon.nnue magic: {:?}",
         magic
     );
@@ -38,13 +39,16 @@ fn main() {
     } else {
         out_buckets_raw
     };
-    let king_buckets = if magic == b"KTNNUE03" && king_buckets_raw > 0 {
+    let king_buckets = if (magic == b"KTNNUE03" || magic == b"KTNNUE04") && king_buckets_raw > 0 {
         king_buckets_raw
     } else {
         1
     };
 
     println!("cargo:rustc-cfg=has_nnue");
+    if magic == b"KTNNUE04" {
+        println!("cargo:rustc-cfg=nnue_pairwise");
+    }
     match hidden {
         256 => {}
         384 => println!("cargo:rustc-cfg=nnue_h384"),
