@@ -83,50 +83,6 @@ async function apiFetch(endpoint, options = {}) {
   return res;
 }
 
-async function probeCloudMastersBook(fen, isWhite) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 1100);
-  try {
-    const url = `https://explorer.lichess.ovh/masters?fen=${encodeURIComponent(fen)}&topGames=0&recentGames=0&moves=6`;
-    const res = await fetch(url, { signal: controller.signal });
-    if (!res.ok) return null;
-    const data = await res.json();
-    if (!data || !Array.isArray(data.moves) || data.moves.length === 0) return null;
-
-    // Only play well-tested, healthy GM mainlines (>= 60 master games, >= 43% score for our side)
-    const eligible = data.moves
-      .map((m) => {
-        const total = (m.white || 0) + (m.draws || 0) + (m.black || 0);
-        const score = isWhite
-          ? ((m.white || 0) + 0.5 * (m.draws || 0)) / Math.max(1, total)
-          : ((m.black || 0) + 0.5 * (m.draws || 0)) / Math.max(1, total);
-        return { uci: m.uci, san: m.san, total, score };
-      })
-      .filter((m) => m.total >= 60 && m.score >= 0.43)
-      .slice(0, 3);
-
-    if (eligible.length === 0) return null;
-
-    // Weight by popularity * performance squared so strong mainlines are strongly favored
-    let sum = 0;
-    const weights = eligible.map((m) => {
-      const w = m.total * (0.2 + m.score * m.score);
-      sum += w;
-      return w;
-    });
-    let r = Math.random() * sum;
-    for (let i = 0; i < eligible.length; i++) {
-      r -= weights[i];
-      if (r <= 0) return eligible[i];
-    }
-    return eligible[0];
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 async function probeSyzygyTablebase(fen) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 1400);
@@ -452,22 +408,9 @@ async function runBot() {
         try {
           const myClockMs = myColor === 'white' ? (state.wtime ?? 60000) : (state.btime ?? 60000);
           const myIncMs = myColor === 'white' ? (state.winc ?? 0) : (state.binc ?? 0);
-          // Skip external HTTP book/Syzygy lookups in UltraBullet or low-clock zero-inc games (use 0ms RAM OwnBook!)
+          // Skip external HTTP Syzygy lookups in UltraBullet or low-clock zero-inc games.
+          // Opening moves are handled at 0ms directly by Ketmon 4.0's embedded self-built OwnBook!
           const skipExternalHttp = myIncMs === 0 && myClockMs <= 20000;
-
-          // Cloud Masters Opening Explorer for first 10 full moves
-          if (moves.length < 20 && !skipExternalHttp) {
-            const master = await probeCloudMastersBook(board.toFen(), myColor === 'white');
-            if (master && master.uci && board.parseUciMove(master.uci)) {
-              const mRes = await apiFetch(`/api/bot/game/${gameId}/move/${master.uci}`, { method: 'POST' });
-              if (mRes.ok) {
-                console.log(
-                  `[Game ${gameId}] Played ${master.uci} | MASTER-BOOK (${master.san}, ${master.total} GM games)`
-                );
-                return;
-              }
-            }
-          }
 
           // 7-piece Cloud Syzygy Tablebase
           const totalPieces = board.pieceCount[0] + board.pieceCount[1];

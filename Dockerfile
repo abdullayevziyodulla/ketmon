@@ -5,6 +5,7 @@ WORKDIR /build
 COPY engine-rs/Cargo.toml ./Cargo.toml
 COPY engine-rs/build.rs ./build.rs
 COPY engine-rs/nnue ./nnue
+COPY engine-rs/book ./book
 COPY engine-rs/src ./src
 RUN if [ "$(uname -m)" = "x86_64" ]; then RUSTFLAGS="-C target-cpu=x86-64-v2" cargo build --release; else cargo build --release; fi
 
