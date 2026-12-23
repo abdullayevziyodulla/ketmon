@@ -52,7 +52,8 @@ const MOVE_OVERHEAD_MS = Math.max(
   60,
   parseInt(process.env.KETMON_OVERHEAD_MS || '', 10) || (CMD_BULLET ? 420 : 600)
 );
-const ENGINE_HASH_MB = Math.max(16, Math.min(512, parseInt(process.env.KETMON_HASH_MB || '', 10) || 64));
+const ENGINE_HASH_MB = Math.max(16, Math.min(4096, parseInt(process.env.KETMON_HASH_MB || '', 10) || 64));
+const ENGINE_THREADS = Math.max(1, Math.min(64, parseInt(process.env.KETMON_THREADS || '', 10) || 1));
 const ALLOWED_SPEEDS = new Set(['ultraBullet', 'bullet', 'blitz', 'rapid', 'classical']);
 
 if (!TOKEN) {
@@ -194,6 +195,7 @@ function createEngineRunner() {
     const send = (cmd) => child.stdin.write(cmd + '\n');
     send('uci');
     send(`setoption name Hash value ${ENGINE_HASH_MB}`);
+    send(`setoption name Threads value ${ENGINE_THREADS}`);
     send('isready');
 
     return {
