@@ -54,6 +54,7 @@ const MOVE_OVERHEAD_MS = Math.max(
 );
 const ENGINE_HASH_MB = Math.max(16, Math.min(4096, parseInt(process.env.KETMON_HASH_MB || '', 10) || 64));
 const ENGINE_THREADS = Math.max(1, Math.min(64, parseInt(process.env.KETMON_THREADS || '', 10) || 1));
+const MIN_BOT_RATING = Math.max(0, parseInt(process.env.KETMON_MIN_BOT_RATING || '', 10) || 2100);
 const ALLOWED_SPEEDS = new Set(['ultraBullet', 'bullet', 'blitz', 'rapid', 'classical']);
 
 if (!TOKEN) {
@@ -567,9 +568,9 @@ async function runBot() {
         const rawRating = myPerf?.rating || 2200;
         const now = Date.now();
 
-        // Match within ±450 of our current displayed rating for this speed
-        const minTarget = rawRating - 450;
-        const maxTarget = rawRating + 450;
+        // Match within ±450 of our current displayed rating, never below MIN_BOT_RATING
+        const minTarget = Math.max(MIN_BOT_RATING, rawRating - 450);
+        const maxTarget = Math.max(minTarget + 400, rawRating + 450);
 
         const eligible = bots.filter((b) => {
           const id = b.id?.toLowerCase();
@@ -582,7 +583,9 @@ async function runBot() {
         const fallback = bots.filter((b) => {
           const id = b.id?.toLowerCase();
           if (!id || id === myId || permanentSkip.has(id)) return false;
-          return now >= (recentlyChallenged.get(id) || 0);
+          if (now < (recentlyChallenged.get(id) || 0)) return false;
+          const r = b.perfs?.[perfKey]?.rating;
+          return r && r >= MIN_BOT_RATING;
         });
 
         const initialPool = eligible.length > 0 ? eligible : fallback;
@@ -655,12 +658,15 @@ async function runBot() {
             if (c.challenger?.id?.toLowerCase() === myId) return; // Ignore our own outgoing challenge echo
 
             let declineReason = null;
+            const isBotChallenger = c.challenger?.title === 'BOT';
+            const challengerRating = c.challenger?.rating || 0;
             if (c.variant?.key !== 'standard') declineReason = 'standard';
             else if (!ALLOWED_SPEEDS.has(c.speed)) declineReason = 'timeControl';
+            else if (isBotChallenger && MIN_BOT_RATING > 0 && challengerRating < MIN_BOT_RATING) declineReason = 'tooWeak';
             else if (activeGames.size >= MAX_CONCURRENT_GAMES) declineReason = 'later';
 
             if (declineReason) {
-              console.log(`[Challenge] Declining ${c.challenger?.name} (${c.variant?.key}/${c.speed}) -> ${declineReason}`);
+              console.log(`[Challenge] Declining ${c.challenger?.name} (${challengerRating || '?'}, ${c.variant?.key}/${c.speed}) -> ${declineReason}`);
               await apiFetch(`/api/challenge/${c.id}/decline`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
