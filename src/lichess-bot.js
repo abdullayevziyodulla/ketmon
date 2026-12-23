@@ -54,7 +54,7 @@ const MOVE_OVERHEAD_MS = Math.max(
 );
 const ENGINE_HASH_MB = Math.max(16, Math.min(4096, parseInt(process.env.KETMON_HASH_MB || '', 10) || 64));
 const ENGINE_THREADS = Math.max(1, Math.min(64, parseInt(process.env.KETMON_THREADS || '', 10) || 1));
-const MIN_BOT_RATING = Math.max(0, parseInt(process.env.KETMON_MIN_BOT_RATING || '', 10) || 2100);
+const MIN_BOT_RATING = Math.max(0, parseInt(process.env.KETMON_MIN_BOT_RATING || '', 10) || 2200);
 const ALLOWED_SPEEDS = new Set(['ultraBullet', 'bullet', 'blitz', 'rapid', 'classical']);
 
 if (!TOKEN) {
