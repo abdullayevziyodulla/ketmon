@@ -654,10 +654,10 @@ async function runBot() {
           return r >= minR;
         };
 
-        const revenge = bots.filter((b) => isReadyCurated(b, REVENGE_TARGETS, Math.max(2500, MIN_BOT_RATING)));
-        const backup = bots.filter((b) => isReadyCurated(b, CURATED_BACKUP_2300, MIN_BOT_RATING));
+        const revenge = bots.filter((b) => isReadyCurated(b, REVENGE_TARGETS, Math.max(2400, MIN_BOT_RATING)));
+        const backup = bots.filter((b) => isReadyCurated(b, CURATED_BACKUP_2300, Math.max(2400, MIN_BOT_RATING)));
 
-        // 100% curated outgoing pool: primary 2500+ revenge rivals first, proven 2300+ backup only if all rivals busy/offline
+        // 100% curated outgoing pool: 2400+ revenge rivals first, 2400+ proven backup only if all rivals busy/offline
         const initialPool = revenge.length > 0 ? revenge : backup;
         if (initialPool.length === 0) return;
 
