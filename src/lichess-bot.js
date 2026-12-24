@@ -54,7 +54,7 @@ const MOVE_OVERHEAD_MS = Math.max(
 );
 const ENGINE_HASH_MB = Math.max(16, Math.min(4096, parseInt(process.env.KETMON_HASH_MB || '', 10) || 64));
 const ENGINE_THREADS = Math.max(1, Math.min(64, parseInt(process.env.KETMON_THREADS || '', 10) || 1));
-const MIN_BOT_RATING = Math.max(0, parseInt(process.env.KETMON_MIN_BOT_RATING || '', 10) || 2200);
+const MIN_BOT_RATING = Math.max(0, parseInt(process.env.KETMON_MIN_BOT_RATING || '', 10) || 2300);
 const ALLOWED_SPEEDS = new Set(['ultraBullet', 'bullet', 'blitz', 'rapid', 'classical']);
 
 if (!TOKEN) {
@@ -493,6 +493,7 @@ async function runBot() {
         }
       };
 
+      let opponentIsBot = false;
       await readNdjsonStream(
         res,
         async (ev) => {
@@ -501,6 +502,7 @@ async function runBot() {
             myColor = whiteId === myId ? 'white' : 'black';
             initialFen = ev.initialFen && ev.initialFen !== 'startpos' ? ev.initialFen : START_FEN;
             const opp = myColor === 'white' ? ev.black : ev.white;
+            opponentIsBot = opp?.title === 'BOT';
             console.log(
               `[Game ${gameId}] Playing ${myColor.toUpperCase()} vs ${opp?.name || 'Anonymous'} (${opp?.rating || '?'}) | ${ev.speed || ''} ${ev.rated ? 'rated' : 'casual'}`
             );
@@ -520,6 +522,9 @@ async function runBot() {
       activeGames.delete(gameId);
       activeEngines.delete(engine);
       engine.terminate();
+      if (opponentIsBot && onBotGameFinished) {
+        onBotGameFinished();
+      }
       try {
         account = await getAccount();
         console.log(`[Ratings Updated] ${formatRatings(account)}`);
@@ -527,7 +532,7 @@ async function runBot() {
         // ignore transient refresh failure
       }
       if (tryMatchmake && activeGames.size < MAX_CONCURRENT_GAMES) {
-        setTimeout(tryMatchmake, 20000);
+        setTimeout(tryMatchmake, 360_000);
       }
     }
   }
@@ -539,6 +544,7 @@ async function runBot() {
   }
 
   let tryMatchmake = null;
+  let onBotGameFinished = null;
 
   // Optional auto-matchmaking loop (--matchmake for Blitz, --bullet for Bullet)
   if (CMD_MATCHMAKE) {
@@ -575,19 +581,38 @@ async function runBot() {
       ? 'Bullet 2+1 / 1+1'
       : 'Blitz 3+2 / 5+3';
     console.log(
-      `[Matchmake] Auto-matchmaking enabled (${modeLabel} rated, up to ${MAX_CONCURRENT_GAMES} concurrent games)`
+      `[Matchmake] Auto-matchmaking enabled (${modeLabel} rated, ${MIN_BOT_RATING}+ bots, polite pacing: >=3m/challenge, 6m post-game, <=90/24h)`
     );
     let clockIdx = 0;
     let rateLimitUntil = 0;
     let lastChallengeSentAt = 0;
+    let lastBotGameEndedAt = 0;
     let consecutive429s = 0;
     let matchmakingInFlight = false;
-    const MIN_CHALLENGE_GAP_MS = 75_000; // Lichess-polite: >= 75s between outgoing challenges (avoids 429 lockouts)
+    const recentBotGames = []; // timestamps of completed bot-vs-bot games in rolling 24h window
+    const MIN_CHALLENGE_GAP_MS = 180_000; // >= 3 min between outgoing challenges (zero 429 risk)
+    const POST_GAME_COOLDOWN_MS = 360_000; // 6 min breather after each bot game (~1 game / 12-14 min -> never hits 100/24h cap)
+    const MAX_OUTGOING_BOT_GAMES_24H = 90; // Leave 10-game safety buffer below Lichess's 100/24h limit
+
+    onBotGameFinished = () => {
+      const now = Date.now();
+      lastBotGameEndedAt = now;
+      recentBotGames.push(now);
+      while (recentBotGames.length > 0 && now - recentBotGames[0] > 86_400_000) {
+        recentBotGames.shift();
+      }
+    };
 
     tryMatchmake = async () => {
       if (matchmakingInFlight || activeGames.size >= MAX_CONCURRENT_GAMES || pendingOutgoingChallenge) return;
       const nowCheck = Date.now();
-      if (nowCheck < rateLimitUntil || nowCheck - lastChallengeSentAt < MIN_CHALLENGE_GAP_MS) return;
+      while (recentBotGames.length > 0 && nowCheck - recentBotGames[0] > 86_400_000) {
+        recentBotGames.shift();
+      }
+      if (recentBotGames.length >= MAX_OUTGOING_BOT_GAMES_24H) return;
+      if (nowCheck < rateLimitUntil) return;
+      if (nowCheck - lastChallengeSentAt < MIN_CHALLENGE_GAP_MS) return;
+      if (nowCheck - lastBotGameEndedAt < POST_GAME_COOLDOWN_MS) return;
       matchmakingInFlight = true;
       try {
         const bots = await fetchOnlineBots(180);
