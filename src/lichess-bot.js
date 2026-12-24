@@ -603,6 +603,24 @@ async function runBot() {
       }
     };
 
+    const REVENGE_TARGETS = new Set([
+      'aggressivestockfish',
+      'sxphia',
+      'rudim-bot',
+      'solobot',
+      'bongaclang',
+      'rookrusty',
+      'deepbecky',
+      'simple-bot',
+      'grail-bot',
+      'duchessai',
+      'weiawaga',
+      'lynx_bot',
+      'pangubot',
+      'borkatower',
+      'renegadeengine',
+    ]);
+
     tryMatchmake = async () => {
       if (matchmakingInFlight || activeGames.size >= MAX_CONCURRENT_GAMES || pendingOutgoingChallenge) return;
       const nowCheck = Date.now();
@@ -617,12 +635,12 @@ async function runBot() {
       try {
         const bots = await fetchOnlineBots(180);
         const myPerf = account.perfs?.[perfKey];
-        const rawRating = myPerf?.rating || 2200;
+        const rawRating = myPerf?.rating || 2500;
         const now = Date.now();
 
-        // Match within ±450 of our current displayed rating, never below MIN_BOT_RATING
-        const minTarget = Math.max(MIN_BOT_RATING, rawRating - 450);
-        const maxTarget = Math.max(minTarget + 400, rawRating + 450);
+        // Match strong peers (prefer 2500+ revenge targets & 2500+ bots; never below MIN_BOT_RATING=2300)
+        const minTarget = Math.max(MIN_BOT_RATING, rawRating - 300);
+        const maxTarget = Math.max(minTarget + 450, rawRating + 450);
 
         const eligible = bots.filter((b) => {
           const id = b.id?.toLowerCase();
@@ -632,6 +650,13 @@ async function runBot() {
           return r && r >= minTarget && r <= maxTarget;
         });
 
+        const revenge = eligible.filter((b) => {
+          const r = b.perfs?.[perfKey]?.rating || 0;
+          return r >= 2500 && REVENGE_TARGETS.has(b.id?.toLowerCase());
+        });
+
+        const strong2500 = eligible.filter((b) => (b.perfs?.[perfKey]?.rating || 0) >= 2500);
+
         const fallback = bots.filter((b) => {
           const id = b.id?.toLowerCase();
           if (!id || id === myId || permanentSkip.has(id)) return false;
@@ -640,7 +665,15 @@ async function runBot() {
           return r && r >= MIN_BOT_RATING;
         });
 
-        const initialPool = eligible.length > 0 ? eligible : fallback;
+        // 75% priority for 2500+ revenge rivals when available, else 2500+ peers, else 2300+ fallback
+        const initialPool =
+          revenge.length > 0 && Math.random() < 0.75
+            ? revenge
+            : strong2500.length > 0
+            ? strong2500
+            : eligible.length > 0
+            ? eligible
+            : fallback;
         if (initialPool.length === 0) return;
 
         // Filter out bots already playing a game
