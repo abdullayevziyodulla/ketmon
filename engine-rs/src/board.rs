@@ -567,21 +567,10 @@ impl Board {
                 }
             };
 
-            // If our king crossed a King-Bucket or Horizontal-Mirror boundary, refresh ONLY our
-            // perspective right now via Finny Table (<3% of moves, zero heap alloc); opponent stays lazy!
+            // Defer king-bucket / horizontal-mirror refreshes lazily (dirty[us] = 4) so pruned moves
+            // NEVER pay for a FinnyTable refresh unless the node is actually evaluated!
             if moved == KING && crate::nnue::needs_king_refresh(us, from, to) {
-                if let Some(net) = crate::nnue::network() {
-                    crate::nnue::finny_refresh_side(
-                        net,
-                        &self.pieces,
-                        &self.colors,
-                        ksq[us] as usize,
-                        &mut self.nnue_finny,
-                        &mut self.nnue_stack[next_ply].sides[us],
-                        us,
-                    );
-                    op.dirty[us] = 0;
-                }
+                op.dirty[us] = 4;
             }
 
             self.nnue_dirty[next_ply] = op;
@@ -602,12 +591,28 @@ impl Board {
             return;
         };
         for p in 0..2 {
-            if self.nnue_dirty[cur].dirty[p] == 0 {
+            let cur_dirty = self.nnue_dirty[cur].dirty[p];
+            if cur_dirty == 0 {
                 continue;
             }
             let mut clean = cur;
-            while clean > 0 && self.nnue_dirty[clean].dirty[p] != 0 {
+            while clean > 0 && self.nnue_dirty[clean].dirty[p] != 0 && self.nnue_dirty[clean].dirty[p] != 4 {
                 clean -= 1;
+            }
+            if self.nnue_dirty[clean].dirty[p] == 4 {
+                // Lazy Finny refresh directly at `cur` (skips all intermediate dirty plies!)
+                let ksq = self.king_sq(p);
+                crate::nnue::finny_refresh_side(
+                    net,
+                    &self.pieces,
+                    &self.colors,
+                    ksq,
+                    &mut self.nnue_finny,
+                    &mut self.nnue_stack[cur].sides[p],
+                    p,
+                );
+                self.nnue_dirty[cur].dirty[p] = 0;
+                continue;
             }
             for ply in (clean + 1)..=cur {
                 let op = self.nnue_dirty[ply];

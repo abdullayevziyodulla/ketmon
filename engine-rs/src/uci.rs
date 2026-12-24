@@ -13,9 +13,11 @@ use crate::types::{INF, START_FEN};
 
 #[cfg(all(has_nnue, nnue_pairwise))]
 pub const ENGINE_NAME: &str = "Ketmon 5.0 NNUE Pairwise";
-#[cfg(all(has_nnue, not(nnue_pairwise), nnue_b8))]
-pub const ENGINE_NAME: &str = "Ketmon 4.0 NNUE Gen3";
-#[cfg(all(has_nnue, not(nnue_pairwise), not(nnue_b8)))]
+#[cfg(all(has_nnue, not(nnue_pairwise), nnue_kb8))]
+pub const ENGINE_NAME: &str = "Ketmon 5.1 NNUE Gen4";
+#[cfg(all(has_nnue, not(nnue_pairwise), not(nnue_kb8), nnue_b8))]
+pub const ENGINE_NAME: &str = "Ketmon 4.1 NNUE Gen3";
+#[cfg(all(has_nnue, not(nnue_pairwise), not(nnue_kb8), not(nnue_b8)))]
 pub const ENGINE_NAME: &str = "Ketmon 3.0 NNUE";
 #[cfg(not(has_nnue))]
 pub const ENGINE_NAME: &str = "Ketmon 2.2";
