@@ -277,7 +277,7 @@ async function upgradeToBot() {
   console.log('Run `npm run lichess` to go online, or `npm run lichess:matchmake` to auto-play other bots.');
 }
 
-async function sendChallenge(username, rated = !CASUAL_MODE, limitSec = 180, incSec = 2) {
+async function sendChallenge(username, rated = !CASUAL_MODE, limitSec = 180, incSec = 2, myUsername = '') {
   const body = new URLSearchParams({
     rated: String(rated),
     'clock.limit': String(limitSec),
@@ -293,14 +293,41 @@ async function sendChallenge(username, rated = !CASUAL_MODE, limitSec = 180, inc
     const txt = await res.text();
     const retryAfter = res.headers.get('retry-after');
     console.log(
-      `[Matchmake] Challenge to ${username} declined/failed (${res.status}${retryAfter ? `, retry-after=${retryAfter}s` : ''}): ${txt.slice(0, 140)}`
+      `[Matchmake] Challenge to ${username} declined/failed (${res.status}${retryAfter ? `, retry-after=${retryAfter}s` : ''}): ${txt.slice(0, 180)}`
     );
-    return res.status === 429 ? 'RATE_LIMITED' : null;
+
+    // Parse Lichess's exact "please wait until <ISO>" timestamp (100 bot-vs-bot games / 24h cap)
+    const isoMatch = txt.match(/(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)/);
+    const resetMs = isoMatch ? Date.parse(isoMatch[1]) : NaN;
+    const lower = txt.toLowerCase();
+    const targetLower = username.toLowerCase();
+    const myLower = myUsername.toLowerCase();
+
+    if (Number.isFinite(resetMs) && resetMs > Date.now()) {
+      const isOpponentCap = lower.includes(`${targetLower} played`) || lower.includes(`to challenge them`);
+      const isMyCap =
+        !isOpponentCap ||
+        lower.includes('you played') ||
+        (myLower && lower.includes(`${myLower} played`));
+      if (isMyCap) {
+        return { kind: 'SELF_DAILY_LIMIT', untilMs: resetMs + 30_000 };
+      }
+      return { kind: 'OPPONENT_DAILY_LIMIT', untilMs: resetMs + 30_000 };
+    }
+
+    if (res.status === 429) {
+      const waitSec = retryAfter ? Math.max(60, parseInt(retryAfter, 10) || 900) : 900;
+      return { kind: 'RATE_LIMITED', waitSec };
+    }
+    if (lower.includes('played 100 games') && !lower.includes(targetLower)) {
+      return { kind: 'SELF_DAILY_LIMIT', untilMs: Date.now() + 60 * 60 * 1000 };
+    }
+    return null;
   }
   const data = await res.json().catch(() => ({}));
   const challengeId = data.challenge?.id || data.id || null;
   console.log(`[Matchmake] Challenged ${username} (${limitSec / 60}+${incSec} ${rated ? 'rated' : 'casual'})`);
-  return challengeId || 'ok';
+  return { kind: 'OK', id: challengeId || 'ok' };
 }
 
 async function cancelChallenge(challengeId) {
@@ -604,25 +631,40 @@ async function runBot() {
         const pickRating = pick.perfs?.[perfKey]?.rating || '?';
         console.log(`[Matchmake] Trying ${pick.username} (${pickRating} ${perfKey}) — ${limitSec / 60}+${incSec} rated`);
         lastChallengeSentAt = Date.now();
-        let chId = null;
+        let chRes = null;
         try {
-          chId = await sendChallenge(pick.username, !CASUAL_MODE, limitSec, incSec);
+          chRes = await sendChallenge(pick.username, !CASUAL_MODE, limitSec, incSec, account.username || '');
         } catch (sendErr) {
           pendingOutgoingChallenge = false;
           throw sendErr;
         }
-        if (chId === 'RATE_LIMITED') {
+        if (!chRes) {
+          pendingOutgoingChallenge = false;
+        } else if (chRes.kind === 'SELF_DAILY_LIMIT') {
+          pendingOutgoingChallenge = false;
+          rateLimitUntil = Math.max(rateLimitUntil, chRes.untilMs);
+          const mins = Math.max(1, Math.round((rateLimitUntil - Date.now()) / 60000));
+          console.log(
+            `[Matchmake] Hit Lichess 100 bot-games/24h cap — pausing outgoing matchmaking for ${mins} min until ${new Date(rateLimitUntil).toISOString()}`
+          );
+          setTimeout(tryMatchmake, Math.min(2_000_000_000, Math.max(60_000, rateLimitUntil - Date.now() + 2000)));
+        } else if (chRes.kind === 'OPPONENT_DAILY_LIMIT') {
+          pendingOutgoingChallenge = false;
+          recentlyChallenged.set(pick.id.toLowerCase(), chRes.untilMs);
+          console.log(
+            `[Matchmake] ${pick.username} hit their 100-game daily cap — skipping them until ${new Date(chRes.untilMs).toISOString()}`
+          );
+        } else if (chRes.kind === 'RATE_LIMITED') {
           pendingOutgoingChallenge = false;
           consecutive429s++;
-          const backoffSec = consecutive429s === 1 ? 900 : 1800; // 15 min -> 30 min so lockout clears cleanly
+          const backoffSec = Math.max(chRes.waitSec || 900, consecutive429s === 1 ? 900 : 1800);
           rateLimitUntil = Date.now() + backoffSec * 1000;
           console.log(
             `[Matchmake] Lichess 429 rate limit (#${consecutive429s}) — pausing outgoing challenges for ${Math.round(backoffSec / 60)} min`
           );
           setTimeout(tryMatchmake, backoffSec * 1000 + 1000);
-        } else if (!chId) {
-          pendingOutgoingChallenge = false;
         } else {
+          const chId = chRes.id;
           consecutive429s = 0;
           // Cancel unanswered challenge after 20s so we move on cleanly
           setTimeout(async () => {
