@@ -55,6 +55,10 @@ const MOVE_OVERHEAD_MS = Math.max(
 const ENGINE_HASH_MB = Math.max(16, Math.min(4096, parseInt(process.env.KETMON_HASH_MB || '', 10) || 64));
 const ENGINE_THREADS = Math.max(1, Math.min(64, parseInt(process.env.KETMON_THREADS || '', 10) || 1));
 const MIN_BOT_RATING = Math.max(0, parseInt(process.env.KETMON_MIN_BOT_RATING || '', 10) || 2300);
+const MAX_OUTGOING_BOT_RATING = Math.max(
+  MIN_BOT_RATING,
+  parseInt(process.env.KETMON_MAX_BOT_RATING || '', 10) || 2699
+);
 const ALLOWED_SPEEDS = new Set(['ultraBullet', 'bullet', 'blitz', 'rapid', 'classical']);
 
 if (!TOKEN) {
@@ -651,7 +655,7 @@ async function runBot() {
           if (!id || id === myId || permanentSkip.has(id) || !set.has(id)) return false;
           if (now < (recentlyChallenged.get(id) || 0)) return false;
           const r = b.perfs?.[perfKey]?.rating || 0;
-          return r >= minR;
+          return r >= minR && r <= MAX_OUTGOING_BOT_RATING;
         };
 
         const revenge = bots.filter((b) => isReadyCurated(b, REVENGE_TARGETS, Math.max(2400, MIN_BOT_RATING)));
