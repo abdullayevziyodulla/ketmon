@@ -11,3 +11,5 @@ gen3_shards/
 ketmon-*-baseline.exe
 *.log
 .DS_Store
+
+gen4_shards/
