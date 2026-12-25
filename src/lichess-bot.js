@@ -448,12 +448,39 @@ async function runBot() {
           // Opening moves are handled at 0ms directly by Ketmon 4.0's embedded self-built OwnBook!
           const skipExternalHttp = myIncMs === 0 && myClockMs <= 20000;
 
+          const postMoveWithRetry = async (uci) => {
+            let lastErr = null;
+            let lastRes = null;
+            for (let attempt = 1; attempt <= 6; attempt++) {
+              try {
+                const r = await apiFetch(`/api/bot/game/${gameId}/move/${uci}`, { method: 'POST' });
+                if (r.ok || (r.status >= 400 && r.status < 500 && r.status !== 429)) return r;
+                lastRes = r;
+                lastErr = new Error(`HTTP ${r.status}`);
+                if (r.status === 429 && attempt < 6) {
+                  const ra = parseInt(r.headers.get('retry-after') || '', 10);
+                  const waitMs = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 15_000) : 1000 * attempt;
+                  console.log(`[Game ${gameId}] Move ${uci} got 429 — retrying in ${waitMs}ms (attempt ${attempt}/6)`);
+                  await new Promise((res) => setTimeout(res, waitMs));
+                  continue;
+                }
+              } catch (err) {
+                lastErr = err;
+              }
+              if (attempt < 6) {
+                await new Promise((res) => setTimeout(res, 350 * attempt));
+              }
+            }
+            if (lastRes) return lastRes;
+            throw lastErr;
+          };
+
           // 7-piece Cloud Syzygy Tablebase
           const totalPieces = board.pieceCount[0] + board.pieceCount[1];
           if (totalPieces <= 7 && board.castling === 0 && !skipExternalHttp) {
             const tb = await probeSyzygyTablebase(board.toFen());
             if (tb && tb.uci && board.parseUciMove(tb.uci)) {
-              const tbRes = await apiFetch(`/api/bot/game/${gameId}/move/${tb.uci}`, { method: 'POST' });
+              const tbRes = await postMoveWithRetry(tb.uci);
               if (tbRes.ok) {
                 console.log(`[Game ${gameId}] Played ${tb.uci} | SYZYGY (${tb.category}, dtz=${tb.dtz ?? '?'})`);
                 return;
@@ -480,23 +507,6 @@ async function runBot() {
 
           const { move, info } = await engine.findBestMove(initialFen, moves, searchOpts);
           if (!move || move === '0000') return;
-
-          const postMoveWithRetry = async (uci) => {
-            let lastErr = null;
-            for (let attempt = 1; attempt <= 4; attempt++) {
-              try {
-                const r = await apiFetch(`/api/bot/game/${gameId}/move/${uci}`, { method: 'POST' });
-                if (r.ok || (r.status >= 400 && r.status < 500)) return r;
-                lastErr = new Error(`HTTP ${r.status}`);
-              } catch (err) {
-                lastErr = err;
-              }
-              if (attempt < 4) {
-                await new Promise((res) => setTimeout(res, 250 * attempt));
-              }
-            }
-            throw lastErr;
-          };
 
           const moveRes = await postMoveWithRetry(move);
           if (moveRes.ok) {
