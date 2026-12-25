@@ -52,20 +52,20 @@ pub struct SearchParams {
 impl Default for SearchParams {
     fn default() -> Self {
         SearchParams {
-            rfp_impr: 61,
-            rfp_non_impr: 83,
-            razor_margin: 246,
-            nmp_eval_div: 182,
-            probcut_margin: 208,
-            futility_base: 106,
-            see_cap_margin: 68,
-            qhist_impr: 3659,
-            qhist_non_impr: 2674,
-            lmr_base: 66,
-            lmr_div: 215,
-            lmr_hist_div: 7946,
-            asp_delta: 15,
-            qs_delta: 199,
+            rfp_impr: 56,
+            rfp_non_impr: 82,
+            razor_margin: 237,
+            nmp_eval_div: 179,
+            probcut_margin: 209,
+            futility_base: 110,
+            see_cap_margin: 70,
+            qhist_impr: 3758,
+            qhist_non_impr: 2769,
+            lmr_base: 63,
+            lmr_div: 211,
+            lmr_hist_div: 7892,
+            asp_delta: 16,
+            qs_delta: 207,
         }
     }
 }

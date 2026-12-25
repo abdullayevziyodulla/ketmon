@@ -41,7 +41,9 @@ const CMD_UPGRADE = args.includes('--upgrade');
 const CMD_BULLET_ALL = args.includes('--bullet-all');
 const CMD_BULLET_ZERO = args.includes('--bullet0');
 const CMD_BULLET = args.includes('--bullet') || CMD_BULLET_ZERO || CMD_BULLET_ALL;
-const CMD_MATCHMAKE = args.includes('--matchmake') || CMD_BULLET;
+const CMD_RAPID = args.includes('--rapid');
+const CMD_BLITZ = args.includes('--blitz') || (args.includes('--matchmake') && !CMD_BULLET && !CMD_RAPID);
+const CMD_MATCHMAKE = args.includes('--matchmake') || CMD_BULLET || CMD_RAPID || CMD_BLITZ;
 const CHALLENGE_IDX = args.indexOf('--challenge');
 const CHALLENGE_TARGET = CHALLENGE_IDX !== -1 ? args[CHALLENGE_IDX + 1] : null;
 const GAMES_IDX = args.indexOf('--games');
@@ -54,11 +56,10 @@ const MOVE_OVERHEAD_MS = Math.max(
 );
 const ENGINE_HASH_MB = Math.max(16, Math.min(4096, parseInt(process.env.KETMON_HASH_MB || '', 10) || 64));
 const ENGINE_THREADS = Math.max(1, Math.min(64, parseInt(process.env.KETMON_THREADS || '', 10) || 1));
-const MIN_BOT_RATING = Math.max(0, parseInt(process.env.KETMON_MIN_BOT_RATING || '', 10) || 2300);
-const MAX_OUTGOING_BOT_RATING = Math.max(
-  MIN_BOT_RATING,
-  parseInt(process.env.KETMON_MAX_BOT_RATING || '', 10) || 2699
-);
+const ENV_MIN_BOT_RATING = parseInt(process.env.KETMON_MIN_BOT_RATING || '', 10);
+const MIN_BOT_RATING = Number.isFinite(ENV_MIN_BOT_RATING) ? Math.max(0, ENV_MIN_BOT_RATING) : 2400;
+const ENV_MAX_BOT_RATING = parseInt(process.env.KETMON_MAX_BOT_RATING || '', 10);
+const MAX_OUTGOING_BOT_RATING = Number.isFinite(ENV_MAX_BOT_RATING) && ENV_MAX_BOT_RATING > 0 ? ENV_MAX_BOT_RATING : Infinity;
 const ALLOWED_SPEEDS = new Set(['ultraBullet', 'bullet', 'blitz', 'rapid', 'classical']);
 
 if (!TOKEN) {
@@ -407,6 +408,7 @@ async function runBot() {
 
     console.log(`\n[Game ${gameId}] Joined (${activeGames.size}/${MAX_CONCURRENT_GAMES} active) -> https://lichess.org/${gameId}`);
     const ac = new AbortController();
+    let opponentIsBot = false;
 
     try {
       const res = await apiFetch(`/api/bot/game/stream/${gameId}`, { signal: ac.signal, stream: true });
@@ -479,7 +481,24 @@ async function runBot() {
           const { move, info } = await engine.findBestMove(initialFen, moves, searchOpts);
           if (!move || move === '0000') return;
 
-          const moveRes = await apiFetch(`/api/bot/game/${gameId}/move/${move}`, { method: 'POST' });
+          const postMoveWithRetry = async (uci) => {
+            let lastErr = null;
+            for (let attempt = 1; attempt <= 4; attempt++) {
+              try {
+                const r = await apiFetch(`/api/bot/game/${gameId}/move/${uci}`, { method: 'POST' });
+                if (r.ok || (r.status >= 400 && r.status < 500)) return r;
+                lastErr = new Error(`HTTP ${r.status}`);
+              } catch (err) {
+                lastErr = err;
+              }
+              if (attempt < 4) {
+                await new Promise((res) => setTimeout(res, 250 * attempt));
+              }
+            }
+            throw lastErr;
+          };
+
+          const moveRes = await postMoveWithRetry(move);
           if (moveRes.ok) {
             const depthMatch = info.match(/depth (\d+)/);
             const scoreMatch = info.match(/score (cp -?\d+|mate -?\d+)/);
@@ -497,7 +516,6 @@ async function runBot() {
         }
       };
 
-      let opponentIsBot = false;
       await readNdjsonStream(
         res,
         async (ev) => {
@@ -550,42 +568,59 @@ async function runBot() {
   let tryMatchmake = null;
   let onBotGameFinished = null;
 
-  // Optional auto-matchmaking loop (--matchmake for Blitz, --bullet for Bullet)
+  // Optional auto-matchmaking loop (--matchmake/--blitz, --bullet/--bullet0/--bullet-all, --rapid; combinable)
   if (CMD_MATCHMAKE) {
-    const perfKey = CMD_BULLET ? 'bullet' : 'blitz';
-    const clocks = CMD_BULLET_ALL
+    const bulletClocks = CMD_BULLET_ALL
       ? [
-          [60, 0],  // 1+0 Bullet
-          [60, 1],  // 1+1 Bullet
-          [120, 1], // 2+1 Bullet
-          [120, 0], // 2+0 Bullet
-          [30, 0],  // 1/2+0 HyperBullet (fastest Lichess BOT API allows)
+          { perf: 'bullet', limit: 60, inc: 0 },  // 1+0 Bullet
+          { perf: 'bullet', limit: 60, inc: 1 },  // 1+1 Bullet
+          { perf: 'bullet', limit: 120, inc: 1 }, // 2+1 Bullet
+          { perf: 'bullet', limit: 120, inc: 0 }, // 2+0 Bullet
+          { perf: 'bullet', limit: 30, inc: 0 },  // 1/2+0 HyperBullet
         ]
       : CMD_BULLET_ZERO
-      ? [
-          [60, 0], // 1+0 bullet (no increment)
-        ]
+      ? [{ perf: 'bullet', limit: 60, inc: 0 }]
       : CMD_BULLET
       ? [
-          [120, 1], // 2+1 bullet
-          [60, 1],  // 1+1 bullet
-          [120, 1], // 2+1 bullet
+          { perf: 'bullet', limit: 120, inc: 1 }, // 2+1 Bullet
+          { perf: 'bullet', limit: 60, inc: 1 },  // 1+1 Bullet
         ]
-      : [
-          [180, 2], // 3+2 blitz
-          [300, 3], // 5+3 blitz
-          [180, 1], // 3+1 blitz
-          [180, 2], // 3+2 blitz
-        ];
-    const modeLabel = CMD_BULLET_ALL
-      ? 'All Bullet (1/2+0 Hyper, 1+0, 1+1, 2+0, 2+1)'
-      : CMD_BULLET_ZERO
-      ? 'Bullet 1+0 (no increment)'
-      : CMD_BULLET
-      ? 'Bullet 2+1 / 1+1'
-      : 'Blitz 3+2 / 5+3';
+      : [];
+    const rapidClocks = CMD_RAPID
+      ? [
+          { perf: 'rapid', limit: 600, inc: 0 }, // 10+0 Rapid
+          { perf: 'rapid', limit: 480, inc: 0 }, // 8+0 Rapid
+          { perf: 'rapid', limit: 600, inc: 5 }, // 10+5 Rapid
+        ]
+      : [];
+    const blitzClocks = CMD_BLITZ
+      ? [
+          { perf: 'blitz', limit: 180, inc: 2 }, // 3+2 Blitz
+          { perf: 'blitz', limit: 300, inc: 3 }, // 5+3 Blitz
+          { perf: 'blitz', limit: 180, inc: 1 }, // 3+1 Blitz
+        ]
+      : [];
+
+    // Interleave enabled speed buckets round-robin so combined modes (e.g. --bullet --rapid) alternate cleanly
+    const buckets = [bulletClocks, rapidClocks, blitzClocks].filter((b) => b.length > 0);
+    const maxLen = Math.max(...buckets.map((b) => b.length));
+    const clocks = [];
+    for (let i = 0; i < maxLen; i++) {
+      for (const b of buckets) {
+        clocks.push(b[i % b.length]);
+      }
+    }
+
+    const modeParts = [];
+    if (CMD_BULLET_ALL) modeParts.push('All Bullet (1/2+0..2+1)');
+    else if (CMD_BULLET_ZERO) modeParts.push('Bullet 1+0');
+    else if (CMD_BULLET) modeParts.push('Bullet 2+1 / 1+1');
+    if (CMD_RAPID) modeParts.push('Rapid 10+0 / 8+0 / 10+5');
+    if (CMD_BLITZ) modeParts.push('Blitz 3+2 / 5+3 / 3+1');
+    const modeLabel = modeParts.join(' + ');
+    const capLabel = Number.isFinite(MAX_OUTGOING_BOT_RATING) ? `${MIN_BOT_RATING}-${MAX_OUTGOING_BOT_RATING}` : `${MIN_BOT_RATING}+ (no upper cap)`;
     console.log(
-      `[Matchmake] Auto-matchmaking enabled (${modeLabel} rated, ${MIN_BOT_RATING}+ bots, polite pacing: >=3m/challenge, 6m post-game, <=90/24h)`
+      `[Matchmake] Auto-matchmaking enabled (${modeLabel} rated, ${capLabel} bots, polite pacing: >=3m/challenge, 6m post-game, <=90/24h)`
     );
     let clockIdx = 0;
     let rateLimitUntil = 0;
@@ -607,34 +642,6 @@ async function runBot() {
       }
     };
 
-    // Curated proven Blitz-accepting bots ONLY (zero random strangers / zero wasted nobot declines!)
-    const REVENGE_TARGETS = new Set([
-      'aggressivestockfish',
-      'sxphia',
-      'rudim-bot',
-      'solobot',
-      'bongaclang',
-      'rookrusty',
-      'deepbecky',
-      'simple-bot',
-      'grail-bot',
-      'duchessai',
-      'weiawaga',
-      'lynx_bot',
-      'pangubot',
-      'borkatower',
-      'renegadeengine',
-    ]);
-    const CURATED_BACKUP_2300 = new Set([
-      'radianceengine',
-      'newengine2022',
-      'likeawizard-bot',
-      'flounderbot',
-      'less_than_one',
-      'bot_adario',
-      'fschess-engine',
-    ]);
-
     tryMatchmake = async () => {
       if (matchmakingInFlight || activeGames.size >= MAX_CONCURRENT_GAMES || pendingOutgoingChallenge) return;
       const nowCheck = Date.now();
@@ -650,28 +657,35 @@ async function runBot() {
         const bots = await fetchOnlineBots(180);
         const now = Date.now();
 
-        const isReadyCurated = (b, set, minR) => {
-          const id = b.id?.toLowerCase();
-          if (!id || id === myId || permanentSkip.has(id) || !set.has(id)) return false;
-          if (now < (recentlyChallenged.get(id) || 0)) return false;
-          const r = b.perfs?.[perfKey]?.rating || 0;
-          return r >= minR && r <= MAX_OUTGOING_BOT_RATING;
-        };
+        let selectedClock = null;
+        let eligible = [];
+        for (let attempt = 0; attempt < clocks.length; attempt++) {
+          const candidateClock = clocks[(clockIdx + attempt) % clocks.length];
+          const found = bots.filter((b) => {
+            const id = b.id?.toLowerCase();
+            if (!id || id === myId || permanentSkip.has(id)) return false;
+            if (now < (recentlyChallenged.get(id) || 0)) return false;
+            const p = b.perfs?.[candidateClock.perf];
+            const r = p?.rating || 0;
+            return (p?.games || 0) > 0 && r >= MIN_BOT_RATING && r <= MAX_OUTGOING_BOT_RATING;
+          });
+          if (found.length > 0) {
+            selectedClock = candidateClock;
+            eligible = found;
+            clockIdx = (clockIdx + attempt + 1) % clocks.length;
+            break;
+          }
+        }
+        if (!selectedClock || eligible.length === 0) return;
 
-        const revenge = bots.filter((b) => isReadyCurated(b, REVENGE_TARGETS, Math.max(2400, MIN_BOT_RATING)));
-        const backup = bots.filter((b) => isReadyCurated(b, CURATED_BACKUP_2300, Math.max(2400, MIN_BOT_RATING)));
-
-        // 100% curated outgoing pool: 2400+ revenge rivals first, 2400+ proven backup only if all rivals busy/offline
-        const initialPool = revenge.length > 0 ? revenge : backup;
-        if (initialPool.length === 0) return;
+        const { perf: perfKey, limit: limitSec, inc: incSec } = selectedClock;
 
         // Filter out bots already playing a game
-        const busyIds = await fetchBusyBotIds(initialPool.map((b) => b.id));
-        const idlePool = initialPool.filter((b) => !busyIds.has(b.id.toLowerCase()));
-        const pool = idlePool.length > 0 ? idlePool : initialPool;
+        const busyIds = await fetchBusyBotIds(eligible.map((b) => b.id));
+        const idlePool = eligible.filter((b) => !busyIds.has(b.id.toLowerCase()));
+        const pool = idlePool.length > 0 ? idlePool : eligible;
 
         const pick = pool[Math.floor(Math.random() * pool.length)];
-        const [limitSec, incSec] = clocks[clockIdx++ % clocks.length];
         recentlyChallenged.set(pick.id.toLowerCase(), now + 10 * 60 * 1000);
         pendingOutgoingChallenge = true;
 
@@ -698,6 +712,8 @@ async function runBot() {
         } else if (chRes.kind === 'OPPONENT_DAILY_LIMIT') {
           pendingOutgoingChallenge = false;
           recentlyChallenged.set(pick.id.toLowerCase(), chRes.untilMs);
+          // Don't burn the full 3m gap when an opponent is already at their 100-game daily cap; try next bot in 20s
+          lastChallengeSentAt = Date.now() - MIN_CHALLENGE_GAP_MS + 20_000;
           console.log(
             `[Matchmake] ${pick.username} hit their 100-game daily cap — skipping them until ${new Date(chRes.untilMs).toISOString()}`
           );

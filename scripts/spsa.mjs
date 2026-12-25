@@ -20,22 +20,22 @@ const INC_MS = Math.max(5, parseInt(process.argv[6] || '12', 10));
 const ENGINE_BIN = path.resolve('engine-rs/target/release/ketmon.exe');
 const OUT_JSON = path.resolve('spsa_tuned.json');
 
-// 14 core search parameters (scaled cleanly with Fishtest-style c_0 perturbation widths)
+// 14 core search parameters (initialized from Ketmon 6.0 SearchParams::default())
 const PARAMS = [
-  { name: 'rfp_impr', val: 66, min: 20, max: 130, c: 8, r: 0.08 },
-  { name: 'rfp_non_impr', val: 86, min: 25, max: 150, c: 10, r: 0.08 },
-  { name: 'razor_margin', val: 250, min: 80, max: 420, c: 24, r: 0.08 },
-  { name: 'nmp_eval_div', val: 180, min: 60, max: 320, c: 20, r: 0.08 },
-  { name: 'probcut_margin', val: 210, min: 70, max: 360, c: 22, r: 0.08 },
-  { name: 'futility_base', val: 110, min: 35, max: 210, c: 14, r: 0.08 },
-  { name: 'see_cap_margin', val: 65, min: 20, max: 150, c: 10, r: 0.08 },
-  { name: 'qhist_impr', val: 3600, min: 1000, max: 7500, c: 400, r: 0.08 },
-  { name: 'qhist_non_impr', val: 2600, min: 800, max: 6000, c: 320, r: 0.08 },
-  { name: 'lmr_base', val: 65, min: 15, max: 140, c: 12, r: 0.08 },
-  { name: 'lmr_div', val: 225, min: 130, max: 350, c: 18, r: 0.08 },
-  { name: 'lmr_hist_div', val: 7500, min: 2500, max: 16000, c: 900, r: 0.08 },
-  { name: 'asp_delta', val: 16, min: 6, max: 40, c: 3, r: 0.08 },
-  { name: 'qs_delta', val: 200, min: 60, max: 340, c: 22, r: 0.08 },
+  { name: 'rfp_impr', val: 61, min: 20, max: 130, c: 8, r: 0.08 },
+  { name: 'rfp_non_impr', val: 83, min: 25, max: 150, c: 10, r: 0.08 },
+  { name: 'razor_margin', val: 246, min: 80, max: 420, c: 24, r: 0.08 },
+  { name: 'nmp_eval_div', val: 182, min: 60, max: 320, c: 20, r: 0.08 },
+  { name: 'probcut_margin', val: 208, min: 70, max: 360, c: 22, r: 0.08 },
+  { name: 'futility_base', val: 106, min: 35, max: 210, c: 14, r: 0.08 },
+  { name: 'see_cap_margin', val: 68, min: 20, max: 150, c: 10, r: 0.08 },
+  { name: 'qhist_impr', val: 3659, min: 1000, max: 7500, c: 400, r: 0.08 },
+  { name: 'qhist_non_impr', val: 2674, min: 800, max: 6000, c: 320, r: 0.08 },
+  { name: 'lmr_base', val: 66, min: 15, max: 140, c: 12, r: 0.08 },
+  { name: 'lmr_div', val: 215, min: 130, max: 350, c: 18, r: 0.08 },
+  { name: 'lmr_hist_div', val: 7946, min: 2500, max: 16000, c: 900, r: 0.08 },
+  { name: 'asp_delta', val: 15, min: 6, max: 40, c: 3, r: 0.08 },
+  { name: 'qs_delta', val: 199, min: 60, max: 340, c: 22, r: 0.08 },
 ];
 
 // 32 sharp & balanced openings for high decisive-game rate in SPSA
