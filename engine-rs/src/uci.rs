@@ -18,7 +18,7 @@ pub const ENGINE_NAME: &str = "Ketmon 5.0 NNUE Pairwise";
 #[cfg(all(has_nnue, not(any(nnue_kb16, nnue_qb64)), not(nnue_pairwise), nnue_kb8))]
 pub const ENGINE_NAME: &str = "Ketmon 6.1 NNUE";
 #[cfg(all(has_nnue, not(any(nnue_kb16, nnue_qb64)), not(nnue_pairwise), not(nnue_kb8), nnue_b8))]
-pub const ENGINE_NAME: &str = "Ketmon 4.1 NNUE Gen3";
+pub const ENGINE_NAME: &str = "Ketmon 6.1 Lite NNUE";
 #[cfg(all(has_nnue, not(any(nnue_kb16, nnue_qb64)), not(nnue_pairwise), not(nnue_kb8), not(nnue_b8)))]
 pub const ENGINE_NAME: &str = "Ketmon 3.0 NNUE";
 #[cfg(not(has_nnue))]
