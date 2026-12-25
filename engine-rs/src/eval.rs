@@ -180,8 +180,13 @@ pub fn evaluate(board: &mut Board, pawn_tt: &mut PawnTable, alpha: i32, beta: i3
 #[cfg(has_nnue)]
 fn evaluate_inner(board: &mut Board, _pawn_tt: &mut PawnTable, _alpha: i32, _beta: i32, _allow_lazy: bool) -> i32 {
     let mut score = board.evaluate_nnue();
-    if board.halfmove >= 14 && board.halfmove < 100 {
-        score = (score * (100 - board.halfmove as i32)) / 100;
+    // Material phase scaling: sharpen middlegame advantages and dampen endgame evals smoothly
+    let phase = board.phase.clamp(0, 24);
+    score = (score * (800 + phase * 12)) / 1024;
+    // Smooth 50-move progress damping (Stockfish-style (200 - halfmove) / 200)
+    if board.halfmove > 0 {
+        let hm = (board.halfmove as i32).min(100);
+        score = (score * (200 - hm)) / 200;
     }
     score.clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
 }

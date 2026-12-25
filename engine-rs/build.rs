@@ -10,6 +10,9 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(nnue_h1024)");
     println!("cargo:rustc-check-cfg=cfg(nnue_b8)");
     println!("cargo:rustc-check-cfg=cfg(nnue_kb8)");
+    println!("cargo:rustc-check-cfg=cfg(nnue_kb16)");
+    println!("cargo:rustc-check-cfg=cfg(nnue_qa181)");
+    println!("cargo:rustc-check-cfg=cfg(nnue_qb64)");
     println!("cargo:rustc-check-cfg=cfg(nnue_pairwise)");
     println!("cargo:rerun-if-changed=nnue/ketmon.nnue");
 
@@ -31,6 +34,8 @@ fn main() {
     );
 
     let hidden = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+    let qa = i32::from_le_bytes([header[16], header[17], header[18], header[19]]);
+    let qb = i32::from_le_bytes([header[20], header[21], header[22], header[23]]);
     let out_buckets_raw = u16::from_le_bytes([header[28], header[29]]);
     let king_buckets_raw = u16::from_le_bytes([header[30], header[31]]);
 
@@ -48,6 +53,16 @@ fn main() {
     println!("cargo:rustc-cfg=has_nnue");
     if magic == b"KTNNUE04" {
         println!("cargo:rustc-cfg=nnue_pairwise");
+    }
+    match qa {
+        181 => println!("cargo:rustc-cfg=nnue_qa181"),
+        255 => {}
+        other => panic!("Unsupported ketmon.nnue QA={} (supported: 181, 255)", other),
+    }
+    match qb {
+        64 => println!("cargo:rustc-cfg=nnue_qb64"),
+        256 => {}
+        other => panic!("Unsupported ketmon.nnue QB={} (supported: 64, 256)", other),
     }
     match hidden {
         256 => {}
@@ -71,8 +86,9 @@ fn main() {
     match king_buckets {
         1 => {}
         8 => println!("cargo:rustc-cfg=nnue_kb8"),
+        16 => println!("cargo:rustc-cfg=nnue_kb16"),
         other => panic!(
-            "Unsupported ketmon.nnue KING_BUCKETS={} (supported: 1, 8)",
+            "Unsupported ketmon.nnue KING_BUCKETS={} (supported: 1, 8, 16)",
             other
         ),
     }

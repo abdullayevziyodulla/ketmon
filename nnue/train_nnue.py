@@ -22,11 +22,11 @@ import torch
 import torch.nn as nn
 
 BASE_INPUT_SIZE = 768
-QA = 255
-QB = 256
+DEFAULT_QA = 181
+DEFAULT_QB = 256
 
-# Exact mirror of Rust `nnue::KING_BUCKET_MAP`
-KING_BUCKET_MAP = np.array(
+# Exact mirror of Rust `nnue::KING_BUCKET_MAP_8`
+KING_BUCKET_MAP_8 = np.array(
     [
         0, 0, 1, 2, 2, 1, 0, 0,
         3, 3, 4, 4, 4, 4, 3, 3,
@@ -36,6 +36,21 @@ KING_BUCKET_MAP = np.array(
         6, 6, 6, 6, 6, 6, 6, 6,
         7, 7, 7, 7, 7, 7, 7, 7,
         7, 7, 7, 7, 7, 7, 7, 7,
+    ],
+    dtype=np.int32,
+)
+
+# Exact mirror of Rust `nnue::KING_BUCKET_MAP_16`
+KING_BUCKET_MAP_16 = np.array(
+    [
+         0,  1,  2,  3,  3,  2,  1,  0,
+         4,  5,  6,  7,  7,  6,  5,  4,
+         8,  8,  9,  9,  9,  9,  8,  8,
+        10, 10, 11, 11, 11, 11, 10, 10,
+        12, 12, 13, 13, 13, 13, 12, 12,
+        12, 12, 13, 13, 13, 13, 12, 12,
+        14, 14, 15, 15, 15, 15, 14, 14,
+        14, 14, 15, 15, 15, 15, 14, 14,
     ],
     dtype=np.int32,
 )
@@ -88,8 +103,9 @@ def unpack_bullet_chunk(records: np.ndarray, num_buckets: int, king_buckets: int
         ntm_ksq = records["opp_ksq"].astype(np.int32)
         stm_mirror = np.where((stm_ksq & 7) >= 4, 7, 0).astype(np.int32)
         ntm_mirror = np.where((ntm_ksq & 7) >= 4, 7, 0).astype(np.int32)
-        stm_kb = KING_BUCKET_MAP[stm_ksq]
-        ntm_kb = KING_BUCKET_MAP[ntm_ksq]
+        kb_map = KING_BUCKET_MAP_16 if king_buckets == 16 else KING_BUCKET_MAP_8
+        stm_kb = kb_map[stm_ksq]
+        ntm_kb = kb_map[ntm_ksq]
 
         stm_base = is_opp * 384 + piece * 64 + (stm_sq_i32 ^ stm_mirror[row_idx])
         ntm_base = (is_opp ^ 1) * 384 + piece * 64 + ((stm_sq_i32 ^ 56) ^ ntm_mirror[row_idx])
@@ -209,13 +225,14 @@ class KetmonNNUE(nn.Module):
         return (self.ft.weight.detach().cpu() + base).clamp(-3.0, 3.0)
 
 
-def export_quantized(model: KetmonNNUE, out_path: str, eval_scale: float):
+def export_quantized(model: KetmonNNUE, out_path: str, eval_scale: float, qa: int = DEFAULT_QA, qb: int = DEFAULT_QB):
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    max_w = 127 if qb == 64 else 511
     with torch.no_grad():
-        ft_w = torch.round(model.folded_ft_weight() * QA).clamp(-32767, 32767).to(torch.int16).numpy()
-        ft_b = torch.round(model.ft_bias.detach().cpu() * QA).clamp(-32767, 32767).to(torch.int16).numpy()
-        out_w = torch.round(model.out_w.detach().cpu() * QB).clamp(-511, 511).to(torch.int16).numpy()
-        out_b = torch.round(model.out_b.detach().cpu() * (QA * QB)).to(torch.int32).numpy()
+        ft_w = torch.round(model.folded_ft_weight() * qa).clamp(-32767, 32767).to(torch.int16).numpy()
+        ft_b = torch.round(model.ft_bias.detach().cpu() * qa).clamp(-32767, 32767).to(torch.int16).numpy()
+        out_w = torch.round(model.out_w.detach().cpu() * qb).clamp(-max_w, max_w).to(torch.int16).numpy()
+        out_b = torch.round(model.out_b.detach().cpu() * (qa * qb)).to(torch.int32).numpy()
 
     if model.pairwise:
         magic = b"KTNNUE04"
@@ -224,8 +241,8 @@ def export_quantized(model: KetmonNNUE, out_path: str, eval_scale: float):
             magic,
             model.input_size,
             model.hidden,
-            QA,
-            QB,
+            qa,
+            qb,
             int(round(eval_scale)),
             model.buckets,
             model.king_buckets,
@@ -237,8 +254,8 @@ def export_quantized(model: KetmonNNUE, out_path: str, eval_scale: float):
             magic,
             model.input_size,
             model.hidden,
-            QA,
-            QB,
+            qa,
+            qb,
             int(round(eval_scale)),
             model.buckets,
             model.king_buckets,
@@ -250,8 +267,8 @@ def export_quantized(model: KetmonNNUE, out_path: str, eval_scale: float):
             magic,
             model.input_size,
             model.hidden,
-            QA,
-            QB,
+            qa,
+            qb,
             int(round(eval_scale)),
             model.buckets,
         )
@@ -269,7 +286,7 @@ def export_quantized(model: KetmonNNUE, out_path: str, eval_scale: float):
 
 
 def eval_quantized_reference(
-    ft_w, ft_b, out_w, out_b, stm_feat, ntm_feat, offsets, buckets, eval_scale: float, pairwise: bool = False
+    ft_w, ft_b, out_w, out_b, stm_feat, ntm_feat, offsets, buckets, eval_scale: float, pairwise: bool = False, qa: int = DEFAULT_QA, qb: int = DEFAULT_QB
 ):
     """Exact mirror of Rust's quantized forward pass for verification."""
     n = len(offsets)
@@ -284,16 +301,16 @@ def eval_quantized_reference(
         b = int(buckets[i])
         acc_s = ft_b.astype(np.int32) + ft_w[s_idx].sum(axis=0, dtype=np.int32)
         acc_n = ft_b.astype(np.int32) + ft_w[n_idx].sum(axis=0, dtype=np.int32)
-        vs = np.clip(acc_s, 0, QA)
-        vn = np.clip(acc_n, 0, QA)
+        vs = np.clip(acc_s, 0, qa)
+        vn = np.clip(acc_n, 0, qa)
         if pairwise:
             sum_s = int((vs[:half] * vs[half:] * out_w[b, :half].astype(np.int32)).sum(dtype=np.int64))
             sum_n = int((vn[:half] * vn[half:] * out_w[b, half:].astype(np.int32)).sum(dtype=np.int64))
         else:
             sum_s = int((vs * vs * out_w[b, :h].astype(np.int32)).sum(dtype=np.int64))
             sum_n = int((vn * vn * out_w[b, h:].astype(np.int32)).sum(dtype=np.int64))
-        out = (sum_s + sum_n) // QA + int(out_b[b])
-        preds[i] = int((out * scale_i) // (QA * QB))
+        out = (sum_s + sum_n) // qa + int(out_b[b])
+        preds[i] = int((out * scale_i) // (qa * qb))
     return preds
 
 
@@ -346,7 +363,9 @@ def main():
     parser.add_argument("--out", default="engine-rs/nnue/ketmon.nnue", help="Output .nnue weights path")
     parser.add_argument("--hidden", type=int, default=768, choices=[256, 384, 512, 768, 1024], help="Hidden layer width")
     parser.add_argument("--buckets", type=int, default=8, choices=[1, 8], help="Output material buckets (1 or 8)")
-    parser.add_argument("--king-buckets", type=int, default=8, choices=[1, 8], help="Input king buckets (1=Gen1/2, 8=Gen3 HM)")
+    parser.add_argument("--king-buckets", type=int, default=16, choices=[1, 8, 16], help="Input king buckets (1=Gen1/2, 8=Gen3, 16=Gen5 HM)")
+    parser.add_argument("--qa", type=int, default=181, choices=[181, 255], help="Accumulator quantization scale (181=fast 1-pass AVX2 + full QB=256 precision)")
+    parser.add_argument("--qb", type=int, default=256, choices=[64, 256], help="Output weight quantization scale (256=high precision)")
     parser.add_argument("--pairwise", action="store_true", help="Use Pairwise CReLU multiplication (KTNNUE04)")
     parser.add_argument("--epochs", type=int, default=10, help="Number of training epochs")
     parser.add_argument("--batch-size", type=int, default=16384, help="Training batch size")
@@ -385,7 +404,7 @@ def main():
         if args.king_buckets > 1
         else f"(768 -> {args.hidden})x2 -> {act_tag} -> {args.buckets}"
     )
-    print(f"=== Ketmon NNUE Trainer {arch_tag} ===")
+    print(f"=== Ketmon NNUE Trainer {arch_tag} | QA={args.qa} QB={args.qb} ===")
     print(
         f"Device: {device}" + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else "")
         + f" | scale={eval_scale:.0f} cp | wdl_weight={args.wdl_weight:.2f} | wd={args.weight_decay:.1e} | ft_wd={args.ft_wd:.1e}"
@@ -435,7 +454,8 @@ def main():
     best_state = None
     t_start = time.time()
 
-    superbatch = args.batch_size * 32  # 524,288 positions per streaming chunk
+    superbatch = args.batch_size * 64  # 1,048,576 positions per streaming chunk
+    use_pin = device.type == "cuda"
 
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -488,16 +508,17 @@ def main():
                             if len(sub) < 64:
                                 continue
                             s_f, n_f, off, bkt, sc, wdl = unpack_bullet_chunk(sub, args.buckets, args.king_buckets)
-                            q.put(
-                                (
-                                    torch.from_numpy(s_f),
-                                    torch.from_numpy(n_f),
-                                    torch.from_numpy(off),
-                                    torch.from_numpy(bkt),
-                                    torch.from_numpy(sc),
-                                    torch.from_numpy(wdl),
-                                )
+                            t_tuple = (
+                                torch.from_numpy(s_f),
+                                torch.from_numpy(n_f),
+                                torch.from_numpy(off),
+                                torch.from_numpy(bkt),
+                                torch.from_numpy(sc),
+                                torch.from_numpy(wdl),
                             )
+                            if use_pin:
+                                t_tuple = tuple(t.pin_memory() for t in t_tuple)
+                            q.put(t_tuple)
                 except Exception as exc:
                     err_box.append(exc)
                 finally:
@@ -546,7 +567,7 @@ def main():
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            export_quantized(model, args.out, eval_scale)
+            export_quantized(model, args.out, eval_scale, qa=args.qa, qb=args.qb)
             marker = " *saved*"
 
         print(
@@ -556,7 +577,7 @@ def main():
 
     if best_state is not None:
         model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
-    ft_w, ft_b, out_w, out_b, out_size = export_quantized(model, args.out, eval_scale)
+    ft_w, ft_b, out_w, out_b, out_size = export_quantized(model, args.out, eval_scale, qa=args.qa, qb=args.qb)
 
     with torch.no_grad():
         sample_n = min(1024, val_n)
@@ -575,7 +596,7 @@ def main():
             * eval_scale
         )
     quant_cp = eval_quantized_reference(
-        ft_w, ft_b, out_w, out_b, s_f, n_f, off, bkt, eval_scale, pairwise=args.pairwise
+        ft_w, ft_b, out_w, out_b, s_f, n_f, off, bkt, eval_scale, pairwise=args.pairwise, qa=args.qa, qb=args.qb
     )
     mae = float(np.mean(np.abs(float_cp - quant_cp)))
     max_err = float(np.max(np.abs(float_cp - quant_cp)))
@@ -583,7 +604,7 @@ def main():
     total_dt = time.time() - t_start
     print(
         f"\nTraining complete in {total_dt:.1f}s! Best val_loss={best_val_loss:.6f}"
-        f"\nExported: {args.out} ({out_size:,} bytes, hidden={args.hidden}, buckets={args.buckets}, kbuckets={args.king_buckets}, pairwise={args.pairwise}, scale={eval_scale:.0f}cp)"
+        f"\nExported: {args.out} ({out_size:,} bytes, hidden={args.hidden}, buckets={args.buckets}, kbuckets={args.king_buckets}, qa={args.qa}, qb={args.qb}, pairwise={args.pairwise}, scale={eval_scale:.0f}cp)"
         f"\nQuantization error vs float: MAE={mae:.2f} cp, Max={max_err:.2f} cp"
     )
 

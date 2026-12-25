@@ -1,5 +1,6 @@
-// Lockless Shared 2-Bucket Transposition Table (16 bytes/entry, XOR-verified atomic slots).
+// Lockless Shared 4-Way 64-Byte Cacheline Transposition Table (16 bytes/entry, XOR-verified atomic slots).
 // Safe for concurrent multi-threaded Lazy SMP probing and storing with zero mutex overhead.
+// Each 4-slot bucket fits in a single 64-byte CPU cacheline, paired with hardware `_mm_prefetch`.
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use crate::types::{Move, MATE_THRESHOLD};
@@ -81,6 +82,34 @@ impl AtomicTTEntry {
     }
 }
 
+#[repr(C, align(64))]
+struct TTBucket {
+    slots: [AtomicTTEntry; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<TTBucket>() == 64);
+
+impl TTBucket {
+    #[inline(always)]
+    fn empty() -> Self {
+        TTBucket {
+            slots: [
+                AtomicTTEntry::empty(),
+                AtomicTTEntry::empty(),
+                AtomicTTEntry::empty(),
+                AtomicTTEntry::empty(),
+            ],
+        }
+    }
+
+    #[inline(always)]
+    fn clear(&self) {
+        for s in &self.slots {
+            s.clear();
+        }
+    }
+}
+
 #[derive(Copy, Clone)]
 pub struct TTProbe {
     pub mv: Move,
@@ -88,37 +117,48 @@ pub struct TTProbe {
     pub eval: i32,
     pub depth: i32,
     pub bound: u8,
+    pub tt_pv: bool,
 }
 
 pub struct TranspositionTable {
-    entries: Vec<AtomicTTEntry>,
-    bucket_mask: usize,
+    buckets: Vec<TTBucket>,
     generation: AtomicU8,
 }
 
 impl TranspositionTable {
     pub fn new(size_mb: usize) -> Self {
         let mb = size_mb.clamp(1, 4096);
-        let max_entries = (mb * 1024 * 1024) / std::mem::size_of::<AtomicTTEntry>();
-        let mut buckets = 1usize;
-        while (buckets << 2) <= max_entries {
-            buckets <<= 1;
-        }
-        let total = buckets * 2;
-        let mut entries = Vec::with_capacity(total);
-        for _ in 0..total {
-            entries.push(AtomicTTEntry::empty());
+        let num_buckets = ((mb * 1024 * 1024) / std::mem::size_of::<TTBucket>()).max(1);
+        let mut buckets = Vec::with_capacity(num_buckets);
+        for _ in 0..num_buckets {
+            buckets.push(TTBucket::empty());
         }
         TranspositionTable {
-            entries,
-            bucket_mask: buckets - 1,
+            buckets,
             generation: AtomicU8::new(0),
         }
     }
 
+    #[inline(always)]
+    fn bucket_index(&self, hash: u64) -> usize {
+        (((hash as u128).wrapping_mul(self.buckets.len() as u128)) >> 64) as usize
+    }
+
+    #[inline(always)]
+    pub fn prefetch(&self, hash: u64) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let idx = self.bucket_index(hash);
+            let ptr = self.buckets.as_ptr().add(idx) as *const i8;
+            std::arch::x86_64::_mm_prefetch(ptr, std::arch::x86_64::_MM_HINT_T0);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = hash;
+    }
+
     pub fn clear(&self) {
-        for e in &self.entries {
-            e.clear();
+        for b in &self.buckets {
+            b.clear();
         }
         self.generation.store(0, Ordering::Relaxed);
     }
@@ -126,37 +166,43 @@ impl TranspositionTable {
     #[inline(always)]
     pub fn new_search(&self) {
         let prev = self.generation.load(Ordering::Relaxed);
-        self.generation.store((prev + 1) & 63, Ordering::Relaxed);
+        self.generation.store((prev + 1) & 31, Ordering::Relaxed);
     }
 
     #[inline(always)]
     pub fn probe(&self, hash: u64, ply: usize) -> Option<TTProbe> {
-        let base = ((hash as usize) & self.bucket_mask) << 1;
-        let (k0, d0) = unsafe { self.entries.get_unchecked(base).load() };
-        let data = if (unpack_flags(d0) & 3) != TT_NONE && k0 == hash {
-            d0
-        } else {
-            let (k1, d1) = unsafe { self.entries.get_unchecked(base + 1).load() };
-            if (unpack_flags(d1) & 3) != TT_NONE && k1 == hash {
-                d1
-            } else {
-                return None;
-            }
-        };
+        let idx = self.bucket_index(hash);
+        let bucket = unsafe { self.buckets.get_unchecked(idx) };
 
-        let mut score = unpack_score(data) as i32;
+        let mut hit_data = 0u64;
+        let mut found = false;
+        for i in 0..4 {
+            let (k, d) = bucket.slots[i].load();
+            if (unpack_flags(d) & 3) != TT_NONE && k == hash {
+                hit_data = d;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return None;
+        }
+
+        let mut score = unpack_score(hit_data) as i32;
         if score >= MATE_THRESHOLD {
             score -= ply as i32;
         } else if score <= -MATE_THRESHOLD {
             score += ply as i32;
         }
+        let flags = unpack_flags(hit_data);
 
         Some(TTProbe {
-            mv: Move(unpack_mv(data)),
+            mv: Move(unpack_mv(hit_data)),
             score,
-            eval: unpack_eval(data) as i32,
-            depth: unpack_depth(data) as i32,
-            bound: unpack_flags(data) & 3,
+            eval: unpack_eval(hit_data) as i32,
+            depth: unpack_depth(hit_data) as i32,
+            bound: flags & 3,
+            tt_pv: (flags & 4) != 0,
         })
     }
 
@@ -170,9 +216,10 @@ impl TranspositionTable {
         bound: u8,
         best_move: Move,
         ply: usize,
+        tt_pv: bool,
     ) {
-        let base = ((hash as usize) & self.bucket_mask) << 1;
-        let s1 = base + 1;
+        let idx = self.bucket_index(hash);
+        let bucket = unsafe { self.buckets.get_unchecked(idx) };
         let gen = self.generation.load(Ordering::Relaxed);
 
         let mut stored_score = score;
@@ -182,69 +229,74 @@ impl TranspositionTable {
             stored_score -= ply as i32;
         }
         let d8 = depth.clamp(-128, 127) as i8;
-        let flags = bound | (gen << 2);
+        let pv_bit = if tt_pv { 4u8 } else { 0u8 };
+        let flags = bound | pv_bit | (gen << 3);
         let stored_eval = eval.clamp(EVAL_NONE, 31_000) as i16;
 
-        let e0_slot = unsafe { self.entries.get_unchecked(base) };
-        let e1_slot = unsafe { self.entries.get_unchecked(s1) };
+        let mut replace_idx = 0usize;
+        let mut worst_quality = i32::MAX;
+        let mut worst_is_empty = false;
+        let mut worst_age = 0i32;
+        let mut worst_depth = i8::MAX;
 
-        let (k0, d0) = e0_slot.load();
-        let f0 = unpack_flags(d0);
-        let b0 = f0 & 3;
-        let depth0 = unpack_depth(d0);
+        for i in 0..4 {
+            let (k, d) = bucket.slots[i].load();
+            let f = unpack_flags(d);
+            let b = f & 3;
+            let slot_depth = unpack_depth(d);
+            let slot_gen = f >> 3;
 
-        if b0 != TT_NONE && k0 == hash {
-            if bound == TT_EXACT || d8 >= depth0 - 1 || (f0 >> 2) != gen {
-                let mv = if !best_move.is_none() { best_move.0 } else { unpack_mv(d0) };
-                let ev = if eval != EVAL_NONE { stored_eval } else { unpack_eval(d0) };
-                let nd = pack_data(mv, stored_score as i16, ev, d8, flags);
-                e0_slot.store(hash, nd);
+            if b != TT_NONE && k == hash {
+                // Exact hash match: update in-place if deeper, exact, or new generation
+                if bound == TT_EXACT || d8 >= slot_depth - 2 || slot_gen != gen {
+                    let mv = if !best_move.is_none() { best_move.0 } else { unpack_mv(d) };
+                    let ev = if eval != EVAL_NONE { stored_eval } else { unpack_eval(d) };
+                    let nd = pack_data(mv, stored_score as i16, ev, d8, flags | (f & 4));
+                    bucket.slots[i].store(hash, nd);
+                }
+                return;
             }
-            return;
+
+            if b == TT_NONE {
+                replace_idx = i;
+                worst_is_empty = true;
+                worst_quality = i32::MIN;
+                continue;
+            }
+
+            if !worst_is_empty {
+                let age_diff = ((gen.wrapping_sub(slot_gen)) & 31) as i32;
+                let quality = (slot_depth as i32) - 8 * age_diff;
+                if quality < worst_quality {
+                    worst_quality = quality;
+                    replace_idx = i;
+                    worst_age = age_diff;
+                    worst_depth = slot_depth;
+                }
+            }
         }
 
-        let (k1, d1) = e1_slot.load();
-        let f1 = unpack_flags(d1);
-        let b1 = f1 & 3;
-        let depth1 = unpack_depth(d1);
-
-        if b1 != TT_NONE && k1 == hash {
-            let mv = if !best_move.is_none() { best_move.0 } else { unpack_mv(d1) };
-            let ev = if eval != EVAL_NONE { stored_eval } else { unpack_eval(d1) };
-            let nd = pack_data(mv, stored_score as i16, ev, d8, flags);
-            if d8 >= depth0 || (f0 >> 2) != gen {
-                e0_slot.store(hash, nd);
-            } else {
-                e1_slot.store(hash, nd);
-            }
-            return;
-        }
-
-        let new_data = pack_data(best_move.0, stored_score as i16, stored_eval, d8, flags);
-
-        if b0 == TT_NONE || (f0 >> 2) != gen || d8 >= depth0 {
-            if b0 != TT_NONE {
-                e1_slot.store(k0, d0); // Demote evicted Slot 0 -> Slot 1
-            }
-            e0_slot.store(hash, new_data);
-        } else if d8 > 0 || b1 == TT_NONE || (f1 >> 2) != gen || depth1 <= 0 {
-            // Never let depth-0 qsearch entries evict fresh main-search entries in Slot 1
-            e1_slot.store(hash, new_data);
+        // Never let depth-0 qsearch evict a bucket full of fresh main-search entries
+        if d8 > 0 || worst_is_empty || worst_age > 0 || worst_depth <= 0 {
+            let new_data = pack_data(best_move.0, stored_score as i16, stored_eval, d8, flags);
+            bucket.slots[replace_idx].store(hash, new_data);
         }
     }
 
     pub fn hashfull(&self) -> u32 {
-        let sample = 1000.min(self.entries.len());
+        let sample_buckets = 250.min(self.buckets.len());
         let gen = self.generation.load(Ordering::Relaxed);
         let mut used = 0u32;
-        for e in &self.entries[..sample] {
-            let (_, d) = e.load();
-            let f = unpack_flags(d);
-            if (f & 3) != TT_NONE && (f >> 2) == gen {
-                used += 1;
+        for b in &self.buckets[..sample_buckets] {
+            for s in &b.slots {
+                let (_, d) = s.load();
+                let f = unpack_flags(d);
+                if (f & 3) != TT_NONE && (f >> 3) == gen {
+                    used += 1;
+                }
             }
         }
-        (used * 1000) / (sample as u32)
+        (used * 1000) / ((sample_buckets * 4) as u32)
     }
 }
 
@@ -264,7 +316,17 @@ mod tests {
             handles.push(thread::spawn(move || {
                 for i in 0..5000u64 {
                     let h = (i.wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ (tid * 1337);
-                    t.store(h, (i % 12) as i32, (i % 400) as i32 - 200, 15, TT_EXACT, Move((i as u16) | 1), 2);
+                    t.prefetch(h);
+                    t.store(
+                        h,
+                        (i % 12) as i32,
+                        (i % 400) as i32 - 200,
+                        15,
+                        TT_EXACT,
+                        Move((i as u16) | 1),
+                        2,
+                        (i & 1) == 0,
+                    );
                     if let Some(p) = t.probe(h, 2) {
                         assert!(p.depth >= 0 && p.depth < 12);
                         assert!(p.score >= -200 && p.score < 200);

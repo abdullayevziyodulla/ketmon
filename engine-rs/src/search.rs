@@ -342,6 +342,8 @@ pub struct Searcher {
     pawn_corr: Vec<[i32; CORR_SIZE]>,         // Pawn correction history (~128 KB)
     non_pawn_corr: [Vec<[i32; CORR_SIZE]>; 2],// White & Black non-pawn correction history (~256 KB)
     minor_corr: Vec<[i32; CORR_SIZE]>,        // Minor-piece + king correction history (~128 KB)
+    cont_corr_1: [[[i32; 64]; 6]; 2],         // 1-ply continuation correction history (3 KB, L1-resident)
+    cont_corr_2: Vec<[i32; CORR_SIZE]>,       // 2-ply pair continuation correction history (~128 KB)
 
     // Per-ply search stacks
     pv_table: [[Move; MAX_PLY + 4]; MAX_PLY + 4],
@@ -350,6 +352,8 @@ pub struct Searcher {
     move_stack: [Move; MAX_PLY + 4],
     piece_stack: [u8; MAX_PLY + 4],
     excluded: [Move; MAX_PLY + 4],
+    double_exts: [i32; MAX_PLY + 4],
+    nmp_min_ply: usize,
     root_excluded: [Move; 16],
     root_excluded_len: usize,
     root_nodes: [[u64; 64]; 64],
@@ -405,12 +409,16 @@ impl Searcher {
             pawn_corr: vec![[0i32; CORR_SIZE]; 2],
             non_pawn_corr: [vec![[0i32; CORR_SIZE]; 2], vec![[0i32; CORR_SIZE]; 2]],
             minor_corr: vec![[0i32; CORR_SIZE]; 2],
+            cont_corr_1: [[[0i32; 64]; 6]; 2],
+            cont_corr_2: vec![[0i32; CORR_SIZE]; 2],
             pv_table: [[Move::NONE; MAX_PLY + 4]; MAX_PLY + 4],
             pv_len: [0; MAX_PLY + 4],
             static_eval: [-INF; MAX_PLY + 4],
             move_stack: [Move::NONE; MAX_PLY + 4],
             piece_stack: [NO_PIECE; MAX_PLY + 4],
             excluded: [Move::NONE; MAX_PLY + 4],
+            double_exts: [0; MAX_PLY + 4],
+            nmp_min_ply: 0,
             root_excluded: [Move::NONE; 16],
             root_excluded_len: 0,
             root_nodes: [[0; 64]; 64],
@@ -510,6 +518,8 @@ impl Searcher {
             self.non_pawn_corr[WHITE][side].fill(0);
             self.non_pawn_corr[BLACK][side].fill(0);
             self.minor_corr[side].fill(0);
+            self.cont_corr_1[side] = [[0i32; 64]; 6];
+            self.cont_corr_2[side].fill(0);
         }
     }
 
@@ -540,13 +550,35 @@ impl Searcher {
     }
 
     #[inline(always)]
-    fn adjust_eval(&self, board: &Board, raw_eval: i32) -> i32 {
+    fn cont_corr_2_idx(p2: usize, to2: usize, p1: usize, to1: usize) -> usize {
+        (((p2 * 64 + to2) * 389 + (p1 * 64 + to1)).wrapping_mul(2_654_435_761usize) >> 12) & CORR_MASK
+    }
+
+    #[inline(always)]
+    fn adjust_eval(&self, board: &Board, raw_eval: i32, ply: usize) -> i32 {
         let side = board.side;
         let cp = self.pawn_corr[side][(board.pawn_hash as usize) & CORR_MASK];
         let cw = self.non_pawn_corr[WHITE][side][(board.non_pawn_hash[WHITE] as usize) & CORR_MASK];
         let cb = self.non_pawn_corr[BLACK][side][(board.non_pawn_hash[BLACK] as usize) & CORR_MASK];
         let cm = self.minor_corr[side][(board.minor_hash as usize) & CORR_MASK];
-        let corr = (cp + ((cw + cb) * 3) / 4 + (cm * 2) / 3) / CORR_GRAIN;
+        let mut corr_sum = cp + ((cw + cb) * 3) / 4 + (cm * 2) / 3;
+        if ply >= 1 {
+            let p1 = self.piece_stack[ply - 1] as usize;
+            let m1 = self.move_stack[ply - 1];
+            if p1 < 6 && !m1.is_none() {
+                let to1 = m1.to_sq();
+                corr_sum += (self.cont_corr_1[side][p1][to1] * 2) / 3;
+                if ply >= 2 {
+                    let p2 = self.piece_stack[ply - 2] as usize;
+                    let m2 = self.move_stack[ply - 2];
+                    if p2 < 6 && !m2.is_none() {
+                        let k2 = Self::cont_corr_2_idx(p2, m2.to_sq(), p1, to1);
+                        corr_sum += (self.cont_corr_2[side][k2] * 2) / 3;
+                    }
+                }
+            }
+        }
+        let corr = corr_sum / CORR_GRAIN;
         (raw_eval + corr).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
     }
 
@@ -557,7 +589,7 @@ impl Searcher {
     }
 
     #[inline(always)]
-    fn update_corr_history(&mut self, board: &Board, diff: i32, depth: i32) {
+    fn update_corr_history(&mut self, board: &Board, diff: i32, depth: i32, ply: usize) {
         let side = board.side;
         let weight = (depth + 1).min(12);
         let scaled_err = (diff * CORR_GRAIN).clamp(-CORR_MAX, CORR_MAX);
@@ -582,6 +614,22 @@ impl Searcher {
             scaled_err,
             weight,
         );
+        if ply >= 1 {
+            let p1 = self.piece_stack[ply - 1] as usize;
+            let m1 = self.move_stack[ply - 1];
+            if p1 < 6 && !m1.is_none() {
+                let to1 = m1.to_sq();
+                Self::update_corr_entry(&mut self.cont_corr_1[side][p1][to1], scaled_err, weight);
+                if ply >= 2 {
+                    let p2 = self.piece_stack[ply - 2] as usize;
+                    let m2 = self.move_stack[ply - 2];
+                    if p2 < 6 && !m2.is_none() {
+                        let k2 = Self::cont_corr_2_idx(p2, m2.to_sq(), p1, to1);
+                        Self::update_corr_entry(&mut self.cont_corr_2[side][k2], scaled_err, weight);
+                    }
+                }
+            }
+        }
     }
 
     #[inline(always)]
@@ -741,7 +789,7 @@ impl Searcher {
         }
         if ply >= MAX_PLY {
             let raw = evaluate_exact(board, &mut self.pawn_tt);
-            return self.adjust_eval(board, raw);
+            return self.adjust_eval(board, raw, ply);
         }
 
         let is_pv = beta - alpha > 1;
@@ -750,9 +798,11 @@ impl Searcher {
         // Probe TT in Quiescence Search
         let mut tt_move = Move::NONE;
         let mut tt_eval = EVAL_NONE;
+        let mut tt_was_pv = false;
         if let Some(hit) = self.tt.probe(board.hash, ply) {
             tt_move = hit.mv;
             tt_eval = hit.eval;
+            tt_was_pv = hit.tt_pv;
             if !is_pv {
                 if hit.bound == TT_EXACT {
                     return hit.score;
@@ -765,6 +815,7 @@ impl Searcher {
                 }
             }
         }
+        let tt_pv = is_pv || tt_was_pv;
 
         let in_check = board.in_check();
         let mut best_score = -INF;
@@ -772,10 +823,10 @@ impl Searcher {
 
         if !in_check {
             stand_pat = if tt_eval != EVAL_NONE {
-                self.adjust_eval(board, tt_eval)
+                self.adjust_eval(board, tt_eval, ply)
             } else {
                 let raw = evaluate(board, &mut self.pawn_tt, alpha - 160, beta + 160);
-                self.adjust_eval(board, raw)
+                self.adjust_eval(board, raw, ply)
             };
             best_score = stand_pat;
             if stand_pat >= beta {
@@ -819,6 +870,7 @@ impl Searcher {
             if !board.make_move(m) {
                 continue;
             }
+            self.tt.prefetch(board.hash);
             legal_count += 1;
 
             let score = -self.quiesce(board, -beta, -alpha, ply + 1);
@@ -851,7 +903,8 @@ impl Searcher {
             } else {
                 TT_EXACT
             };
-            self.tt.store(board.hash, 0, best_score, tt_eval, bound, best_move, ply);
+            self.tt
+                .store(board.hash, 0, best_score, tt_eval, bound, best_move, ply, tt_pv);
         }
 
         best_score
@@ -865,6 +918,7 @@ impl Searcher {
         mut beta: i32,
         ply: usize,
         allow_null: bool,
+        cut_node: bool,
     ) -> i32 {
         self.pv_len[ply] = ply;
 
@@ -902,7 +956,7 @@ impl Searcher {
 
         if ply >= MAX_PLY {
             let raw = evaluate_exact(board, &mut self.pawn_tt);
-            return self.adjust_eval(board, raw);
+            return self.adjust_eval(board, raw, ply);
         }
 
         let in_check = board.in_check();
@@ -927,6 +981,7 @@ impl Searcher {
         let mut tt_eval = EVAL_NONE;
         let mut tt_depth = -1;
         let mut tt_bound = TT_NONE;
+        let mut tt_was_pv = false;
 
         if excluded.is_none() {
             if let Some(hit) = self.tt.probe(board.hash, ply) {
@@ -935,6 +990,7 @@ impl Searcher {
                 tt_eval = hit.eval;
                 tt_depth = hit.depth;
                 tt_bound = hit.bound;
+                tt_was_pv = hit.tt_pv;
 
                 if !is_pv && !is_root && tt_depth >= depth {
                     if tt_bound == TT_EXACT {
@@ -949,6 +1005,8 @@ impl Searcher {
                 }
             }
         }
+        let tt_pv = is_pv || tt_was_pv;
+        let tt_capture = !tt_move.is_none() && tt_move.is_capture();
 
         // Internal Iterative Reductions (IIR)
         if !in_check && excluded.is_none() && depth >= 4 && tt_move.is_none() {
@@ -972,7 +1030,7 @@ impl Searcher {
             } else {
                 evaluate_exact(board, &mut self.pawn_tt)
             };
-            corrected_eval = self.adjust_eval(board, raw_eval);
+            corrected_eval = self.adjust_eval(board, raw_eval, ply);
             self.static_eval[ply] = corrected_eval;
             improving =
                 ply >= 2 && self.static_eval[ply - 2] != -INF && corrected_eval > self.static_eval[ply - 2];
@@ -1010,19 +1068,39 @@ impl Searcher {
                 }
             }
 
-            // Null Move Pruning
-            if allow_null && depth >= 3 && eval >= beta && board.has_non_pawn_material(board.side) {
+            // Null Move Pruning (with verification search at depth >= 12)
+            if allow_null
+                && ply >= self.nmp_min_ply
+                && depth >= 3
+                && eval >= beta
+                && board.has_non_pawn_material(board.side)
+            {
                 let r = 3 + depth / 3 + ((eval - beta) / self.params.nmp_eval_div).min(3);
                 self.move_stack[ply] = Move::NONE;
                 self.piece_stack[ply] = NO_PIECE;
+                self.double_exts[ply + 1] = self.double_exts[ply];
                 board.make_null_move();
-                let null_score = -self.negamax(board, depth - 1 - r, -beta, -beta + 1, ply + 1, false);
+                self.tt.prefetch(board.hash);
+                let null_score = -self.negamax(board, depth - 1 - r, -beta, -beta + 1, ply + 1, false, !cut_node);
                 board.unmake_null_move();
                 if self.stopped {
                     return 0;
                 }
                 if null_score >= beta && null_score < MATE_THRESHOLD {
-                    return beta;
+                    if depth < 12 || self.nmp_min_ply > 0 {
+                        return beta;
+                    }
+                    // Zugzwang-safe NMP verification search at high depth
+                    let verif_depth = (depth - r).max(1);
+                    self.nmp_min_ply = ply + (3 * verif_depth as usize) / 4;
+                    let v = self.negamax(board, verif_depth, beta - 1, beta, ply, false, false);
+                    self.nmp_min_ply = 0;
+                    if self.stopped {
+                        return 0;
+                    }
+                    if v >= beta {
+                        return beta;
+                    }
                 }
             }
 
@@ -1050,18 +1128,20 @@ impl Searcher {
                         if !board.make_move(m) {
                             continue;
                         }
+                        self.tt.prefetch(board.hash);
                         self.move_stack[ply] = m;
                         self.piece_stack[ply] = att as u8;
+                        self.double_exts[ply + 1] = self.double_exts[ply];
                         let mut score = -self.quiesce(board, -pc_beta, -pc_beta + 1, ply + 1);
                         if score >= pc_beta && !self.stopped {
-                            score = -self.negamax(board, pc_depth, -pc_beta, -pc_beta + 1, ply + 1, true);
+                            score = -self.negamax(board, pc_depth, -pc_beta, -pc_beta + 1, ply + 1, true, !cut_node);
                         }
                         board.unmake_move();
                         if self.stopped {
                             return 0;
                         }
                         if score >= pc_beta {
-                            self.tt.store(board.hash, pc_depth, score, raw_eval, TT_LOWER, m, ply);
+                            self.tt.store(board.hash, pc_depth, score, raw_eval, TT_LOWER, m, ply, tt_pv);
                             return score;
                         }
                     }
@@ -1136,7 +1216,7 @@ impl Searcher {
                 }
             }
 
-            // Singular Extension, Multi-Cut & Negative Extension at depth >= 7
+            // Singular Extension (Single + Double), Multi-Cut & Negative Extension at depth >= 7
             let mut extension = 0i32;
             if !is_root
                 && excluded.is_none()
@@ -1150,17 +1230,22 @@ impl Searcher {
                 let singular_beta = (tt_score - 2 * depth).max(-MATE_THRESHOLD + 1);
                 let singular_depth = (depth - 1) / 2;
                 self.excluded[ply] = m;
-                let s_score = self.negamax(board, singular_depth, singular_beta - 1, singular_beta, ply, false);
+                let s_score = self.negamax(board, singular_depth, singular_beta - 1, singular_beta, ply, false, cut_node);
                 self.excluded[ply] = Move::NONE;
                 if self.stopped {
                     return 0;
                 }
                 if s_score < singular_beta {
                     extension = 1;
+                    if !is_pv && s_score < singular_beta - 35 && self.double_exts[ply] < 6 {
+                        extension = 2;
+                    }
                 } else if singular_beta >= beta {
                     return singular_beta; // Multi-Cut pruning
                 } else if tt_score >= beta {
                     extension = -1; // Negative extension when non-singular above beta
+                } else if cut_node {
+                    extension = -1; // Negative extension on expected cut-nodes
                 }
             }
 
@@ -1173,9 +1258,11 @@ impl Searcher {
             if !board.make_move(m) {
                 continue;
             }
+            self.tt.prefetch(board.hash);
             legal_moves += 1;
             self.move_stack[ply] = m;
             self.piece_stack[ply] = attacker_before as u8;
+            self.double_exts[ply + 1] = self.double_exts[ply] + i32::from(extension == 2);
 
             let gives_check = board.in_check();
 
@@ -1207,7 +1294,8 @@ impl Searcher {
             let next_depth = depth - 1 + extension;
             let score;
             if legal_moves == 1 {
-                score = -self.negamax(board, next_depth, -beta, -alpha, ply + 1, true);
+                let child_cut = if is_pv { false } else { !cut_node };
+                score = -self.negamax(board, next_depth, -beta, -alpha, ply + 1, true, child_cut);
             } else {
                 let mut reduction = 0i32;
                 if depth >= 3
@@ -1220,8 +1308,14 @@ impl Searcher {
                     && m.flag() != FLAG_CASTLE_QUEEN
                 {
                     let mut r = self.lmr_table[(depth as usize).min(63)][(legal_moves as usize).min(63)];
-                    if is_pv {
+                    if tt_pv {
                         r -= 1;
+                    }
+                    if !tt_pv && cut_node {
+                        r += 1;
+                    }
+                    if tt_capture && !tt_pv {
+                        r += 1;
                     }
                     if !improving {
                         r += 1;
@@ -1247,19 +1341,37 @@ impl Searcher {
                     };
                     r -= (h / self.params.lmr_hist_div).clamp(-2, 2);
                     reduction = r.clamp(0, (next_depth - 1).max(0));
+                } else if depth >= 3
+                    && legal_moves >= 3
+                    && is_capture
+                    && !is_promo
+                    && is_bad_cap
+                    && !in_check
+                    && !gives_check
+                    && extension == 0
+                {
+                    let mut r = 1 + (depth / 6).min(1);
+                    if tt_pv {
+                        r -= 1;
+                    }
+                    if !tt_pv && cut_node {
+                        r += 1;
+                    }
+                    reduction = r.clamp(0, (next_depth - 1).max(0));
                 }
 
                 // Zero-window PVS scout search
-                let mut s = -self.negamax(board, next_depth - reduction, -alpha - 1, -alpha, ply + 1, true);
+                let scout_cut = if reduction > 0 { true } else { !cut_node };
+                let mut s = -self.negamax(board, next_depth - reduction, -alpha - 1, -alpha, ply + 1, true, scout_cut);
 
                 // Re-search at full depth if LMR beat alpha
                 if reduction > 0 && s > alpha && !self.stopped {
-                    s = -self.negamax(board, next_depth, -alpha - 1, -alpha, ply + 1, true);
+                    s = -self.negamax(board, next_depth, -alpha - 1, -alpha, ply + 1, true, !cut_node);
                 }
 
                 // Re-search full window if zero-window beat alpha inside PV window
                 if s > alpha && s < beta && !self.stopped {
-                    s = -self.negamax(board, next_depth, -beta, -alpha, ply + 1, true);
+                    s = -self.negamax(board, next_depth, -beta, -alpha, ply + 1, true, false);
                 }
                 score = s;
             }
@@ -1344,11 +1456,11 @@ impl Searcher {
                     || (bound == TT_LOWER && best_score > corrected_eval)
                     || (bound == TT_UPPER && best_score < corrected_eval))
             {
-                self.update_corr_history(board, best_score - corrected_eval, depth);
+                self.update_corr_history(board, best_score - corrected_eval, depth, ply);
             }
 
             self.tt
-                .store(board.hash, depth, best_score, raw_eval, bound, best_move, ply);
+                .store(board.hash, depth, best_score, raw_eval, bound, best_move, ply, tt_pv);
         }
 
         best_score
@@ -1444,6 +1556,8 @@ impl Searcher {
         self.piece_stack = [NO_PIECE; MAX_PLY + 4];
         self.static_eval = [-INF; MAX_PLY + 4];
         self.excluded = [Move::NONE; MAX_PLY + 4];
+        self.double_exts = [0; MAX_PLY + 4];
+        self.nmp_min_ply = 0;
         self.root_excluded_len = 0;
         self.root_nodes = [[0; 64]; 64];
 
@@ -1556,7 +1670,7 @@ impl Searcher {
                         let mut beta = (best_score + delta).min(INF);
                         let mut s;
                         loop {
-                            s = self.negamax(board, depth, alpha, beta, 0, true);
+                            s = self.negamax(board, depth, alpha, beta, 0, true, false);
                             if self.stopped {
                                 break;
                             }
@@ -1577,7 +1691,7 @@ impl Searcher {
                         }
                         score = s;
                     } else {
-                        score = self.negamax(board, depth, -INF, INF, 0, true);
+                        score = self.negamax(board, depth, -INF, INF, 0, true, false);
                     }
 
                     if self.stopped && self.completed_depth >= 1 {
@@ -1668,7 +1782,7 @@ impl Searcher {
                     let mut lines: Vec<(i32, Move, Vec<Move>)> = Vec::with_capacity(multi_pv);
 
                     for _ in 0..multi_pv {
-                        let sc = self.negamax(board, depth, -INF, INF, 0, true);
+                        let sc = self.negamax(board, depth, -INF, INF, 0, true, false);
                         if self.stopped && self.completed_depth >= 1 {
                             break;
                         }
@@ -1759,6 +1873,8 @@ impl Searcher {
         self.piece_stack = [NO_PIECE; MAX_PLY + 4];
         self.static_eval = [-INF; MAX_PLY + 4];
         self.excluded = [Move::NONE; MAX_PLY + 4];
+        self.double_exts = [0; MAX_PLY + 4];
+        self.nmp_min_ply = 0;
         self.root_excluded_len = 0;
         self.nodes = 0;
         self.last_flushed_nodes = 0;
@@ -1787,7 +1903,7 @@ impl Searcher {
                 let mut beta = (best_score + delta).min(INF);
                 let mut s;
                 loop {
-                    s = self.negamax(board, depth, alpha, beta, 0, true);
+                    s = self.negamax(board, depth, alpha, beta, 0, true, false);
                     if self.stopped {
                         break;
                     }
@@ -1808,7 +1924,7 @@ impl Searcher {
                 }
                 s
             } else {
-                self.negamax(board, depth, -INF, INF, 0, true)
+                self.negamax(board, depth, -INF, INF, 0, true, false)
             };
             if self.stopped {
                 break;

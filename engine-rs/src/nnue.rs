@@ -11,9 +11,11 @@ use crate::types::*;
 
 pub const BASE_INPUT_SIZE: usize = 768;
 
-#[cfg(nnue_kb8)]
+#[cfg(nnue_kb16)]
+pub const KING_BUCKETS: usize = 16;
+#[cfg(all(not(nnue_kb16), nnue_kb8))]
 pub const KING_BUCKETS: usize = 8;
-#[cfg(not(nnue_kb8))]
+#[cfg(not(any(nnue_kb16, nnue_kb8)))]
 pub const KING_BUCKETS: usize = 1;
 
 pub const INPUT_SIZE: usize = BASE_INPUT_SIZE * KING_BUCKETS;
@@ -42,7 +44,13 @@ pub const PAIRWISE: bool = false;
 pub const OUT_PER_SIDE: usize = if PAIRWISE { HIDDEN_SIZE / 2 } else { HIDDEN_SIZE };
 pub const OUT_TOTAL: usize = OUT_PER_SIDE * 2;
 
+#[cfg(nnue_qa181)]
+pub const QA: i32 = 181;
+#[cfg(not(nnue_qa181))]
 pub const QA: i32 = 255;
+#[cfg(nnue_qb64)]
+pub const QB: i32 = 64;
+#[cfg(not(nnue_qb64))]
 pub const QB: i32 = 256;
 pub const EVAL_SCALE: i32 = 220;
 const HEADER_SIZE: usize = 32;
@@ -54,7 +62,7 @@ const EXPECTED_FILE_BYTES: usize = HEADER_SIZE
 ///   0: castled corner (a1/b1/g1/h1)   1: c1/f1   2: uncastled center (d1/e1)
 ///   3: rank-2 wing (a2/b2/g2/h2)      4: rank-2 center (c2..f2)
 ///   5: ranks 3-4   6: ranks 5-6       7: ranks 7-8
-pub const KING_BUCKET_MAP: [usize; 64] = [
+pub const KING_BUCKET_MAP_8: [usize; 64] = [
     0, 0, 1, 2, 2, 1, 0, 0,
     3, 3, 4, 4, 4, 4, 3, 3,
     5, 5, 5, 5, 5, 5, 5, 5,
@@ -64,6 +72,24 @@ pub const KING_BUCKET_MAP: [usize; 64] = [
     7, 7, 7, 7, 7, 7, 7, 7,
     7, 7, 7, 7, 7, 7, 7, 7,
 ];
+
+/// 16 horizontally-symmetric King Buckets (full per-square resolution on ranks 1-2,
+/// wing/center splits on ranks 3, 4, 5-6, and 7-8).
+pub const KING_BUCKET_MAP_16: [usize; 64] = [
+     0,  1,  2,  3,  3,  2,  1,  0,
+     4,  5,  6,  7,  7,  6,  5,  4,
+     8,  8,  9,  9,  9,  9,  8,  8,
+    10, 10, 11, 11, 11, 11, 10, 10,
+    12, 12, 13, 13, 13, 13, 12, 12,
+    12, 12, 13, 13, 13, 13, 12, 12,
+    14, 14, 15, 15, 15, 15, 14, 14,
+    14, 14, 15, 15, 15, 15, 14, 14,
+];
+
+#[cfg(nnue_kb16)]
+pub const KING_BUCKET_MAP: [usize; 64] = KING_BUCKET_MAP_16;
+#[cfg(not(nnue_kb16))]
+pub const KING_BUCKET_MAP: [usize; 64] = KING_BUCKET_MAP_8;
 
 // Cached CPU feature flag: 0 = uninit, 1 = no AVX2, 2 = AVX2 supported
 static AVX2_FLAG: AtomicU8 = AtomicU8::new(0);
@@ -431,7 +457,7 @@ pub const fn feature_idx(
 
 #[cfg(target_arch = "x86_64")]
 mod simd_x86 {
-    use super::{HIDDEN_SIZE, OUT_PER_SIDE, QA};
+    use super::{HIDDEN_SIZE, OUT_PER_SIDE, QA, QB};
     use std::arch::x86_64::*;
 
     #[target_feature(enable = "avx2")]
@@ -593,17 +619,62 @@ mod simd_x86 {
     ) -> i64 {
         let zero = _mm256_setzero_si256();
         let v_qa = _mm256_set1_epi16(QA as i16);
-        let mask3 = _mm256_set1_epi16(3);
-
-        let mut sum_q_us = _mm256_setzero_si256();
-        let mut sum_r_us = _mm256_setzero_si256();
-        let mut sum_q_th = _mm256_setzero_si256();
-        let mut sum_r_th = _mm256_setzero_si256();
-
         let up = us.as_ptr();
         let tp = them.as_ptr();
         let wu = w_us.as_ptr();
         let wt = w_them.as_ptr();
+
+        if QA == 181 {
+            // Fast single-pass SCReLU: 181^2 = 32761 < 32767 (exact i16!), works at full QB=256 precision!
+            let mut sum_us = _mm256_setzero_si256();
+            let mut sum_th = _mm256_setzero_si256();
+            let mut i = 0;
+            while i < HIDDEN_SIZE {
+                let vu = _mm256_min_epi16(
+                    _mm256_max_epi16(_mm256_loadu_si256(up.add(i) as *const __m256i), zero),
+                    v_qa,
+                );
+                let vt = _mm256_min_epi16(
+                    _mm256_max_epi16(_mm256_loadu_si256(tp.add(i) as *const __m256i), zero),
+                    v_qa,
+                );
+                let w0 = _mm256_loadu_si256(wu.add(i) as *const __m256i);
+                let w1 = _mm256_loadu_si256(wt.add(i) as *const __m256i);
+                sum_us = _mm256_add_epi32(sum_us, _mm256_madd_epi16(_mm256_mullo_epi16(vu, vu), w0));
+                sum_th = _mm256_add_epi32(sum_th, _mm256_madd_epi16(_mm256_mullo_epi16(vt, vt), w1));
+                i += 16;
+            }
+            return hsum_i32_avx2(sum_us) + hsum_i32_avx2(sum_th);
+        }
+
+        if QB == 64 {
+            // Fast single-pass SCReLU: |w| <= 127 => |vu * w| <= 255 * 127 = 32385 < 32767 (exact i16!)
+            let mut sum_us = _mm256_setzero_si256();
+            let mut sum_th = _mm256_setzero_si256();
+            let mut i = 0;
+            while i < HIDDEN_SIZE {
+                let vu = _mm256_min_epi16(
+                    _mm256_max_epi16(_mm256_loadu_si256(up.add(i) as *const __m256i), zero),
+                    v_qa,
+                );
+                let vt = _mm256_min_epi16(
+                    _mm256_max_epi16(_mm256_loadu_si256(tp.add(i) as *const __m256i), zero),
+                    v_qa,
+                );
+                let w0 = _mm256_loadu_si256(wu.add(i) as *const __m256i);
+                let w1 = _mm256_loadu_si256(wt.add(i) as *const __m256i);
+                sum_us = _mm256_add_epi32(sum_us, _mm256_madd_epi16(_mm256_mullo_epi16(vu, w0), vu));
+                sum_th = _mm256_add_epi32(sum_th, _mm256_madd_epi16(_mm256_mullo_epi16(vt, w1), vt));
+                i += 16;
+            }
+            return hsum_i32_avx2(sum_us) + hsum_i32_avx2(sum_th);
+        }
+
+        let mask3 = _mm256_set1_epi16(3);
+        let mut sum_q_us = _mm256_setzero_si256();
+        let mut sum_r_us = _mm256_setzero_si256();
+        let mut sum_q_th = _mm256_setzero_si256();
+        let mut sum_r_th = _mm256_setzero_si256();
 
         let mut i = 0;
         while i < HIDDEN_SIZE {
@@ -653,17 +724,60 @@ mod simd_x86 {
     ) -> i64 {
         let zero = _mm_setzero_si128();
         let v_qa = _mm_set1_epi16(QA as i16);
-        let mask3 = _mm_set1_epi16(3);
-
-        let mut sum_q_us = _mm_setzero_si128();
-        let mut sum_r_us = _mm_setzero_si128();
-        let mut sum_q_th = _mm_setzero_si128();
-        let mut sum_r_th = _mm_setzero_si128();
-
         let up = us.as_ptr();
         let tp = them.as_ptr();
         let wu = w_us.as_ptr();
         let wt = w_them.as_ptr();
+
+        if QA == 181 {
+            let mut sum_us = _mm_setzero_si128();
+            let mut sum_th = _mm_setzero_si128();
+            let mut i = 0;
+            while i < HIDDEN_SIZE {
+                let vu = _mm_min_epi16(
+                    _mm_max_epi16(_mm_loadu_si128(up.add(i) as *const __m128i), zero),
+                    v_qa,
+                );
+                let vt = _mm_min_epi16(
+                    _mm_max_epi16(_mm_loadu_si128(tp.add(i) as *const __m128i), zero),
+                    v_qa,
+                );
+                let w0 = _mm_loadu_si128(wu.add(i) as *const __m128i);
+                let w1 = _mm_loadu_si128(wt.add(i) as *const __m128i);
+                sum_us = _mm_add_epi32(sum_us, _mm_madd_epi16(_mm_mullo_epi16(vu, vu), w0));
+                sum_th = _mm_add_epi32(sum_th, _mm_madd_epi16(_mm_mullo_epi16(vt, vt), w1));
+                i += 8;
+            }
+            return hsum_i32_sse2(sum_us) + hsum_i32_sse2(sum_th);
+        }
+
+        if QB == 64 {
+            let mut sum_us = _mm_setzero_si128();
+            let mut sum_th = _mm_setzero_si128();
+            let mut i = 0;
+            while i < HIDDEN_SIZE {
+                let vu = _mm_min_epi16(
+                    _mm_max_epi16(_mm_loadu_si128(up.add(i) as *const __m128i), zero),
+                    v_qa,
+                );
+                let vt = _mm_min_epi16(
+                    _mm_max_epi16(_mm_loadu_si128(tp.add(i) as *const __m128i), zero),
+                    v_qa,
+                );
+                let w0 = _mm_loadu_si128(wu.add(i) as *const __m128i);
+                let w1 = _mm_loadu_si128(wt.add(i) as *const __m128i);
+                sum_us = _mm_add_epi32(sum_us, _mm_madd_epi16(_mm_mullo_epi16(vu, w0), vu));
+                sum_th = _mm_add_epi32(sum_th, _mm_madd_epi16(_mm_mullo_epi16(vt, w1), vt));
+                i += 8;
+            }
+            return hsum_i32_sse2(sum_us) + hsum_i32_sse2(sum_th);
+        }
+
+        let mask3 = _mm_set1_epi16(3);
+        let mut sum_q_us = _mm_setzero_si128();
+        let mut sum_r_us = _mm_setzero_si128();
+        let mut sum_q_th = _mm_setzero_si128();
+        let mut sum_r_th = _mm_setzero_si128();
 
         let mut i = 0;
         while i < HIDDEN_SIZE {
@@ -705,17 +819,78 @@ mod simd_x86 {
     ) -> i64 {
         let zero = _mm256_setzero_si256();
         let v_qa = _mm256_set1_epi16(QA as i16);
-        let mask3 = _mm256_set1_epi16(3);
-
-        let mut sum_q_us = _mm256_setzero_si256();
-        let mut sum_r_us = _mm256_setzero_si256();
-        let mut sum_q_th = _mm256_setzero_si256();
-        let mut sum_r_th = _mm256_setzero_si256();
-
         let up = us.as_ptr();
         let tp = them.as_ptr();
         let wu = w_us.as_ptr();
         let wt = w_them.as_ptr();
+
+        if QA == 181 {
+            let mut sum_us = _mm256_setzero_si256();
+            let mut sum_th = _mm256_setzero_si256();
+            let mut i = 0;
+            while i < OUT_PER_SIDE {
+                let vu0 = _mm256_min_epi16(
+                    _mm256_max_epi16(_mm256_loadu_si256(up.add(i) as *const __m256i), zero),
+                    v_qa,
+                );
+                let vu1 = _mm256_min_epi16(
+                    _mm256_max_epi16(_mm256_loadu_si256(up.add(i + OUT_PER_SIDE) as *const __m256i), zero),
+                    v_qa,
+                );
+                let w0 = _mm256_loadu_si256(wu.add(i) as *const __m256i);
+                sum_us = _mm256_add_epi32(sum_us, _mm256_madd_epi16(_mm256_mullo_epi16(vu0, vu1), w0));
+
+                let vt0 = _mm256_min_epi16(
+                    _mm256_max_epi16(_mm256_loadu_si256(tp.add(i) as *const __m256i), zero),
+                    v_qa,
+                );
+                let vt1 = _mm256_min_epi16(
+                    _mm256_max_epi16(_mm256_loadu_si256(tp.add(i + OUT_PER_SIDE) as *const __m256i), zero),
+                    v_qa,
+                );
+                let w1 = _mm256_loadu_si256(wt.add(i) as *const __m256i);
+                sum_th = _mm256_add_epi32(sum_th, _mm256_madd_epi16(_mm256_mullo_epi16(vt0, vt1), w1));
+                i += 16;
+            }
+            return hsum_i32_avx2(sum_us) + hsum_i32_avx2(sum_th);
+        }
+
+        if QB == 64 {
+            let mut sum_us = _mm256_setzero_si256();
+            let mut sum_th = _mm256_setzero_si256();
+            let mut i = 0;
+            while i < OUT_PER_SIDE {
+                let vu0 = _mm256_min_epi16(
+                    _mm256_max_epi16(_mm256_loadu_si256(up.add(i) as *const __m256i), zero),
+                    v_qa,
+                );
+                let vu1 = _mm256_min_epi16(
+                    _mm256_max_epi16(_mm256_loadu_si256(up.add(i + OUT_PER_SIDE) as *const __m256i), zero),
+                    v_qa,
+                );
+                let w0 = _mm256_loadu_si256(wu.add(i) as *const __m256i);
+                sum_us = _mm256_add_epi32(sum_us, _mm256_madd_epi16(_mm256_mullo_epi16(vu0, w0), vu1));
+
+                let vt0 = _mm256_min_epi16(
+                    _mm256_max_epi16(_mm256_loadu_si256(tp.add(i) as *const __m256i), zero),
+                    v_qa,
+                );
+                let vt1 = _mm256_min_epi16(
+                    _mm256_max_epi16(_mm256_loadu_si256(tp.add(i + OUT_PER_SIDE) as *const __m256i), zero),
+                    v_qa,
+                );
+                let w1 = _mm256_loadu_si256(wt.add(i) as *const __m256i);
+                sum_th = _mm256_add_epi32(sum_th, _mm256_madd_epi16(_mm256_mullo_epi16(vt0, w1), vt1));
+                i += 16;
+            }
+            return hsum_i32_avx2(sum_us) + hsum_i32_avx2(sum_th);
+        }
+
+        let mask3 = _mm256_set1_epi16(3);
+        let mut sum_q_us = _mm256_setzero_si256();
+        let mut sum_r_us = _mm256_setzero_si256();
+        let mut sum_q_th = _mm256_setzero_si256();
+        let mut sum_r_th = _mm256_setzero_si256();
 
         let mut i = 0;
         while i < OUT_PER_SIDE {
@@ -764,17 +939,78 @@ mod simd_x86 {
     ) -> i64 {
         let zero = _mm_setzero_si128();
         let v_qa = _mm_set1_epi16(QA as i16);
-        let mask3 = _mm_set1_epi16(3);
-
-        let mut sum_q_us = _mm_setzero_si128();
-        let mut sum_r_us = _mm_setzero_si128();
-        let mut sum_q_th = _mm_setzero_si128();
-        let mut sum_r_th = _mm_setzero_si128();
-
         let up = us.as_ptr();
         let tp = them.as_ptr();
         let wu = w_us.as_ptr();
         let wt = w_them.as_ptr();
+
+        if QA == 181 {
+            let mut sum_us = _mm_setzero_si128();
+            let mut sum_th = _mm_setzero_si128();
+            let mut i = 0;
+            while i < OUT_PER_SIDE {
+                let vu0 = _mm_min_epi16(
+                    _mm_max_epi16(_mm_loadu_si128(up.add(i) as *const __m128i), zero),
+                    v_qa,
+                );
+                let vu1 = _mm_min_epi16(
+                    _mm_max_epi16(_mm_loadu_si128(up.add(i + OUT_PER_SIDE) as *const __m128i), zero),
+                    v_qa,
+                );
+                let w0 = _mm_loadu_si128(wu.add(i) as *const __m128i);
+                sum_us = _mm_add_epi32(sum_us, _mm_madd_epi16(_mm_mullo_epi16(vu0, vu1), w0));
+
+                let vt0 = _mm_min_epi16(
+                    _mm_max_epi16(_mm_loadu_si128(tp.add(i) as *const __m128i), zero),
+                    v_qa,
+                );
+                let vt1 = _mm_min_epi16(
+                    _mm_max_epi16(_mm_loadu_si128(tp.add(i + OUT_PER_SIDE) as *const __m128i), zero),
+                    v_qa,
+                );
+                let w1 = _mm_loadu_si128(wt.add(i) as *const __m128i);
+                sum_th = _mm_add_epi32(sum_th, _mm_madd_epi16(_mm_mullo_epi16(vt0, vt1), w1));
+                i += 8;
+            }
+            return hsum_i32_sse2(sum_us) + hsum_i32_sse2(sum_th);
+        }
+
+        if QB == 64 {
+            let mut sum_us = _mm_setzero_si128();
+            let mut sum_th = _mm_setzero_si128();
+            let mut i = 0;
+            while i < OUT_PER_SIDE {
+                let vu0 = _mm_min_epi16(
+                    _mm_max_epi16(_mm_loadu_si128(up.add(i) as *const __m128i), zero),
+                    v_qa,
+                );
+                let vu1 = _mm_min_epi16(
+                    _mm_max_epi16(_mm_loadu_si128(up.add(i + OUT_PER_SIDE) as *const __m128i), zero),
+                    v_qa,
+                );
+                let w0 = _mm_loadu_si128(wu.add(i) as *const __m128i);
+                sum_us = _mm_add_epi32(sum_us, _mm_madd_epi16(_mm_mullo_epi16(vu0, w0), vu1));
+
+                let vt0 = _mm_min_epi16(
+                    _mm_max_epi16(_mm_loadu_si128(tp.add(i) as *const __m128i), zero),
+                    v_qa,
+                );
+                let vt1 = _mm_min_epi16(
+                    _mm_max_epi16(_mm_loadu_si128(tp.add(i + OUT_PER_SIDE) as *const __m128i), zero),
+                    v_qa,
+                );
+                let w1 = _mm_loadu_si128(wt.add(i) as *const __m128i);
+                sum_th = _mm_add_epi32(sum_th, _mm_madd_epi16(_mm_mullo_epi16(vt0, w1), vt1));
+                i += 8;
+            }
+            return hsum_i32_sse2(sum_us) + hsum_i32_sse2(sum_th);
+        }
+
+        let mask3 = _mm_set1_epi16(3);
+        let mut sum_q_us = _mm_setzero_si128();
+        let mut sum_r_us = _mm_setzero_si128();
+        let mut sum_q_th = _mm_setzero_si128();
+        let mut sum_r_th = _mm_setzero_si128();
 
         let mut i = 0;
         while i < OUT_PER_SIDE {
