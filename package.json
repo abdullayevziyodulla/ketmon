@@ -1,8 +1,14 @@
 {
   "name": "ketmon-chess-engine",
-  "version": "2.0.0",
-  "description": "Ketmon 2.0 — 64-bit bitboard chess engine written from scratch in Rust, with a dark-studio Web UI and native Lichess BOT runner.",
+  "version": "6.1.0",
+  "description": "Ketmon 6.1 — 100% original Rust NNUE chess engine (~3600+ CCRL Blitz 4T), with a dark-studio Web UI, SPSA tuner, and Lichess BOT runner.",
   "type": "module",
+  "license": "GPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/abdullayevziyodulla/ketmon.git"
+  },
+  "homepage": "https://lichess.org/@/KetmonChess",
   "scripts": {
     "build": "cargo build --release --manifest-path engine-rs/Cargo.toml",
     "test": "cargo test --release --manifest-path engine-rs/Cargo.toml",

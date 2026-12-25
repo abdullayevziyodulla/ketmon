@@ -1,8 +1,14 @@
 [package]
 name = "ketmon"
-version = "2.0.0"
+version = "6.1.0"
 edition = "2021"
-description = "Ketmon — high-speed 64-bit bitboard chess engine written from scratch in Rust"
+authors = ["Ziyodulla Abdullayev"]
+description = "Ketmon — 100% original 64-bit bitboard NNUE chess engine written from scratch in pure Rust (0 external crates)"
+license = "GPL-3.0-only"
+repository = "https://github.com/abdullayevziyodulla/ketmon"
+homepage = "https://lichess.org/@/KetmonChess"
+keywords = ["chess", "chess-engine", "nnue", "uci", "bitboard"]
+categories = ["games", "algorithms"]
 
 [profile.release]
 opt-level = 3

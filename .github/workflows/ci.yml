@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  rust-engine:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: engine-rs
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Run unit tests (release)
+        run: cargo test --release
+      - name: Build release binary & verify UCI
+        run: |
+          cargo build --release
+          printf 'uci\nisready\nquit\n' | ./target/release/ketmon | grep -q 'uciok'
+          ./target/release/ketmon --bench
