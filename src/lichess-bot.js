@@ -385,8 +385,16 @@ async function runBot() {
   const activeGames = new Set();
   const activeEngines = new Set();
   const recentlyChallenged = new Map(); // botId -> timestamp
-  const permanentSkip = new Set(); // bots that declined with nobot / casual
+  const BLOCKED_BOTS = new Set(['aggressivestockfish']);
+  const permanentSkip = new Set(BLOCKED_BOTS); // blocked bots + bots that declined with nobot / casual
   let pendingOutgoingChallenge = false;
+
+  // Dynamic rating floor: never play rated games where a draw loses Elo (opponent_rating < my_rating)
+  const getMinRatingForPerf = (perfKey) => {
+    const myPerf = account?.perfs?.[perfKey];
+    const myRating = myPerf && (myPerf.games || 0) > 0 ? myPerf.rating || 0 : 0;
+    return Math.max(MIN_BOT_RATING, myRating);
+  };
 
   const cleanupAllEngines = () => {
     for (const eng of activeEngines) {
@@ -671,13 +679,14 @@ async function runBot() {
         let eligible = [];
         for (let attempt = 0; attempt < clocks.length; attempt++) {
           const candidateClock = clocks[(clockIdx + attempt) % clocks.length];
+          const minRating = getMinRatingForPerf(candidateClock.perf);
           const found = bots.filter((b) => {
             const id = b.id?.toLowerCase();
             if (!id || id === myId || permanentSkip.has(id)) return false;
             if (now < (recentlyChallenged.get(id) || 0)) return false;
             const p = b.perfs?.[candidateClock.perf];
             const r = p?.rating || 0;
-            return (p?.games || 0) > 0 && r >= MIN_BOT_RATING && r <= MAX_OUTGOING_BOT_RATING;
+            return (p?.games || 0) > 0 && r >= minRating && r <= MAX_OUTGOING_BOT_RATING;
           });
           if (found.length > 0) {
             selectedClock = candidateClock;
@@ -773,10 +782,14 @@ async function runBot() {
             if (c.challenger?.id?.toLowerCase() === myId) return; // Ignore our own outgoing challenge echo
 
             let declineReason = null;
+            const challengerId = c.challenger?.id?.toLowerCase() || '';
             const isBotChallenger = c.challenger?.title === 'BOT';
             const challengerRating = c.challenger?.rating || 0;
-            if (c.variant?.key !== 'standard') declineReason = 'standard';
+            const dynamicFloor = getMinRatingForPerf(c.speed);
+            if (BLOCKED_BOTS.has(challengerId)) declineReason = 'generic';
+            else if (c.variant?.key !== 'standard') declineReason = 'standard';
             else if (!ALLOWED_SPEEDS.has(c.speed)) declineReason = 'timeControl';
+            else if (c.rated && challengerRating < dynamicFloor) declineReason = 'tooWeak';
             else if (isBotChallenger && MIN_BOT_RATING > 0 && challengerRating < MIN_BOT_RATING) declineReason = 'tooWeak';
             else if (activeGames.size >= MAX_CONCURRENT_GAMES) declineReason = 'later';
 
