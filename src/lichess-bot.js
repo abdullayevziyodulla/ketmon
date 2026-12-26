@@ -59,7 +59,7 @@ const ENGINE_THREADS = Math.max(1, Math.min(64, parseInt(process.env.KETMON_THRE
 const ENV_MIN_BOT_RATING = parseInt(process.env.KETMON_MIN_BOT_RATING || '', 10);
 const MIN_BOT_RATING = Number.isFinite(ENV_MIN_BOT_RATING) ? Math.max(0, ENV_MIN_BOT_RATING) : 2400;
 const ENV_MAX_BOT_RATING = parseInt(process.env.KETMON_MAX_BOT_RATING || '', 10);
-const MAX_OUTGOING_BOT_RATING = Number.isFinite(ENV_MAX_BOT_RATING) && ENV_MAX_BOT_RATING > 0 ? ENV_MAX_BOT_RATING : Infinity;
+const MAX_OUTGOING_BOT_RATING = Number.isFinite(ENV_MAX_BOT_RATING) && ENV_MAX_BOT_RATING > 0 ? ENV_MAX_BOT_RATING : 2699;
 const ALLOWED_SPEEDS = new Set(['ultraBullet', 'bullet', 'blitz', 'rapid', 'classical']);
 
 if (!TOKEN) {
@@ -680,13 +680,14 @@ async function runBot() {
         for (let attempt = 0; attempt < clocks.length; attempt++) {
           const candidateClock = clocks[(clockIdx + attempt) % clocks.length];
           const minRating = getMinRatingForPerf(candidateClock.perf);
+          const maxRating = Math.max(MAX_OUTGOING_BOT_RATING, minRating + 120);
           const found = bots.filter((b) => {
             const id = b.id?.toLowerCase();
             if (!id || id === myId || permanentSkip.has(id)) return false;
             if (now < (recentlyChallenged.get(id) || 0)) return false;
             const p = b.perfs?.[candidateClock.perf];
             const r = p?.rating || 0;
-            return (p?.games || 0) > 0 && r >= minRating && r <= MAX_OUTGOING_BOT_RATING;
+            return (p?.games || 0) > 0 && r >= minRating && r <= maxRating;
           });
           if (found.length > 0) {
             selectedClock = candidateClock;
