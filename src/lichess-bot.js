@@ -48,6 +48,8 @@ const CHALLENGE_IDX = args.indexOf('--challenge');
 const CHALLENGE_TARGET = CHALLENGE_IDX !== -1 ? args[CHALLENGE_IDX + 1] : null;
 const GAMES_IDX = args.indexOf('--games');
 const MAX_CONCURRENT_GAMES = GAMES_IDX !== -1 ? Math.max(1, Math.min(4, parseInt(args[GAMES_IDX + 1], 10) || 2)) : 2;
+const BLITZ_GOAL_IDX = args.indexOf('--blitz-goal');
+const BLITZ_GOAL_RATING = BLITZ_GOAL_IDX !== -1 ? parseInt(args[BLITZ_GOAL_IDX + 1], 10) || 0 : 0;
 const CASUAL_MODE = args.includes('--casual');
 
 const MOVE_OVERHEAD_MS = Math.max(
@@ -635,12 +637,16 @@ async function runBot() {
     else if (CMD_BULLET) modeParts.push('Bullet 2+1 / 1+1');
     if (CMD_RAPID) modeParts.push('Rapid 10+0 / 8+0 / 10+5');
     if (CMD_BLITZ) modeParts.push('Blitz 3+2 / 5+3 / 3+1');
-    const modeLabel = modeParts.join(' + ');
+    const modeLabel =
+      BLITZ_GOAL_RATING > 0 && blitzClocks.length > 0 && rapidClocks.length > 0
+        ? `Blitz until >=${BLITZ_GOAL_RATING}, then Rapid`
+        : modeParts.join(' + ');
     const capLabel = Number.isFinite(MAX_OUTGOING_BOT_RATING) ? `${MIN_BOT_RATING}-${MAX_OUTGOING_BOT_RATING}` : `${MIN_BOT_RATING}+ (no upper cap)`;
     console.log(
       `[Matchmake] Auto-matchmaking enabled (${modeLabel} rated, ${capLabel} bots, polite pacing: >=3m/challenge, 6m post-game, <=90/24h)`
     );
     let clockIdx = 0;
+    let blitzGoalAnnounced = false;
     let rateLimitUntil = 0;
     let lastChallengeSentAt = 0;
     let lastBotGameEndedAt = 0;
@@ -675,10 +681,24 @@ async function runBot() {
         const bots = await fetchOnlineBots(180);
         const now = Date.now();
 
+        let activeClocks = clocks;
+        if (BLITZ_GOAL_RATING > 0 && blitzClocks.length > 0 && rapidClocks.length > 0) {
+          const curBlitz = account?.perfs?.blitz?.rating || 0;
+          if (curBlitz >= BLITZ_GOAL_RATING) {
+            if (!blitzGoalAnnounced) {
+              blitzGoalAnnounced = true;
+              console.log(`[Matchmake] GOAL REACHED! Blitz is ${curBlitz} (>= ${BLITZ_GOAL_RATING}) — switching to Rapid!`);
+            }
+            activeClocks = rapidClocks;
+          } else {
+            activeClocks = blitzClocks;
+          }
+        }
+
         let selectedClock = null;
         let eligible = [];
-        for (let attempt = 0; attempt < clocks.length; attempt++) {
-          const candidateClock = clocks[(clockIdx + attempt) % clocks.length];
+        for (let attempt = 0; attempt < activeClocks.length; attempt++) {
+          const candidateClock = activeClocks[(clockIdx + attempt) % activeClocks.length];
           const minRating = getMinRatingForPerf(candidateClock.perf);
           const maxRating = Math.max(MAX_OUTGOING_BOT_RATING, minRating + 120);
           const found = bots.filter((b) => {
@@ -692,7 +712,7 @@ async function runBot() {
           if (found.length > 0) {
             selectedClock = candidateClock;
             eligible = found;
-            clockIdx = (clockIdx + attempt + 1) % clocks.length;
+            clockIdx = (clockIdx + attempt + 1) % activeClocks.length;
             break;
           }
         }
