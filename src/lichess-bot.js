@@ -387,7 +387,7 @@ async function runBot() {
   const activeGames = new Set();
   const activeEngines = new Set();
   const recentlyChallenged = new Map(); // botId -> timestamp
-  const BLOCKED_BOTS = new Set(['aggressivestockfish', 'weiawaga']);
+  const BLOCKED_BOTS = new Set(['aggressivestockfish', 'weiawaga', 'simple-bot']);
   const permanentSkip = new Set(BLOCKED_BOTS); // blocked bots + bots that declined with nobot / casual
   let pendingOutgoingChallenge = false;
 
