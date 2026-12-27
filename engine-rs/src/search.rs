@@ -1341,7 +1341,8 @@ impl Searcher {
                     };
                     r -= (h / self.params.lmr_hist_div).clamp(-2, 2);
                     reduction = r.clamp(0, (next_depth - 1).max(0));
-                } else if depth >= 3
+                } else if !is_root
+                    && depth >= 3
                     && legal_moves >= 3
                     && is_capture
                     && !is_promo
@@ -1495,7 +1496,17 @@ impl Searcher {
                     return (soft, hard.max(soft));
                 }
             }
-            let default_mtg = if my_inc == 0 { 44.0 } else { 26.0 };
+            let default_mtg = if my_inc == 0 {
+                if mt >= 90_000 {
+                    34.0
+                } else if mt >= 45_000 {
+                    39.0
+                } else {
+                    44.0
+                }
+            } else {
+                26.0
+            };
             let mtg = opts.movestogo.map(|m| m.max(1) as f64).unwrap_or(default_mtg);
             let move_num = board.fullmove.max(1);
             let phase_factor = if move_num <= 6 {

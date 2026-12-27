@@ -183,6 +183,37 @@ fn evaluate_inner(board: &mut Board, _pawn_tt: &mut PawnTable, _alpha: i32, _bet
     // Material phase scaling: sharpen middlegame advantages and dampen endgame evals smoothly
     let phase = board.phase.clamp(0, 24);
     score = (score * (800 + phase * 12)) / 1024;
+
+    // Endgame draw scaling (Opposite-Colored Bishops & lone minor with zero pawns)
+    if phase <= 4 {
+        let w_bishops = board.piece_bb(WHITE, BISHOP);
+        let b_bishops = board.piece_bb(BLACK, BISHOP);
+        if w_bishops.count_ones() == 1
+            && b_bishops.count_ones() == 1
+            && (board.piece_bb(WHITE, QUEEN)
+                | board.piece_bb(BLACK, QUEEN)
+                | board.piece_bb(WHITE, ROOK)
+                | board.piece_bb(BLACK, ROOK)
+                | board.piece_bb(WHITE, KNIGHT)
+                | board.piece_bb(BLACK, KNIGHT))
+                == 0
+            && ((w_bishops & DARK_SQUARES) != 0) != ((b_bishops & DARK_SQUARES) != 0)
+        {
+            score = (score * 65) / 100;
+        } else if phase <= 1 {
+            let white_adv = if board.side == WHITE { score > 0 } else { score < 0 };
+            let strong = if white_adv { WHITE } else { BLACK };
+            if board.piece_bb(strong, PAWN) == 0 {
+                let others = board.colors[strong] ^ bit(board.king_sq(strong));
+                if others.count_ones() == 1
+                    && (others & (board.piece_bb(strong, KNIGHT) | board.piece_bb(strong, BISHOP))) != 0
+                {
+                    score /= 8;
+                }
+            }
+        }
+    }
+
     // Smooth 50-move progress damping (Stockfish-style (200 - halfmove) / 200)
     if board.halfmove > 0 {
         let hm = (board.halfmove as i32).min(100);
