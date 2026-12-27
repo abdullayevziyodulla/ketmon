@@ -62,7 +62,17 @@ const ENV_MIN_BOT_RATING = parseInt(process.env.KETMON_MIN_BOT_RATING || '', 10)
 const MIN_BOT_RATING = Number.isFinite(ENV_MIN_BOT_RATING) ? Math.max(0, ENV_MIN_BOT_RATING) : 2400;
 const ENV_MAX_BOT_RATING = parseInt(process.env.KETMON_MAX_BOT_RATING || '', 10);
 const MAX_OUTGOING_BOT_RATING = Number.isFinite(ENV_MAX_BOT_RATING) && ENV_MAX_BOT_RATING > 0 ? ENV_MAX_BOT_RATING : 2699;
-const ALLOWED_SPEEDS = new Set(['ultraBullet', 'bullet', 'blitz', 'rapid', 'classical']);
+const ALLOWED_SPEEDS = (() => {
+  if (!CMD_MATCHMAKE) return new Set(['ultraBullet', 'bullet', 'blitz', 'rapid', 'classical']);
+  const s = new Set();
+  if (CMD_BULLET) {
+    s.add('bullet');
+    if (CMD_BULLET_ALL) s.add('ultraBullet');
+  }
+  if (CMD_BLITZ) s.add('blitz');
+  if (CMD_RAPID) s.add('rapid');
+  return s.size > 0 ? s : new Set(['ultraBullet', 'bullet', 'blitz', 'rapid', 'classical']);
+})();
 
 if (!TOKEN) {
   console.error('\nMissing LICHESS_TOKEN!');
