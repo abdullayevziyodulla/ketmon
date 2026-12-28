@@ -1504,6 +1504,10 @@ impl Searcher {
                 } else {
                     44.0
                 }
+            } else if mt < 30_000 {
+                34.0
+            } else if mt < 130_000 && my_inc <= 1500 {
+                32.0
             } else {
                 26.0
             };
@@ -1516,10 +1520,30 @@ impl Searcher {
             } else {
                 1.0
             };
-            let base = ((mt as f64) / mtg + (my_inc as f64) * 0.75) * phase_factor;
-            let max_frac = if mt < 15000 { 0.25 } else { 0.42 };
-            let hard_cap = (mt.saturating_sub(200) as f64).min((mt as f64) * max_frac).max(20.0);
-            let hard = (base * 2.5).min(hard_cap).max(20.0) as u64;
+            let inc_mul = if mt < 3_500 {
+                0.35
+            } else if mt < 10_000 {
+                0.55
+            } else if mt < 25_000 {
+                0.65
+            } else {
+                0.75
+            };
+            let base = ((mt as f64) / mtg + (my_inc as f64) * inc_mul) * phase_factor;
+            let (max_frac, hard_mul) = if mt < 3_500 {
+                (0.14, 1.65)
+            } else if mt < 10_000 {
+                (0.16, 1.80)
+            } else if mt < 25_000 {
+                (0.20, 1.90)
+            } else if my_inc > 0 && mt < 130_000 && my_inc <= 1500 {
+                (0.24, 1.95)
+            } else {
+                (0.42, 2.50)
+            };
+            let reserve = if mt < 4_000 { 250 } else { 350 };
+            let hard_cap = (mt.saturating_sub(reserve) as f64).min((mt as f64) * max_frac).max(20.0);
+            let hard = (base * hard_mul).min(hard_cap).max(20.0) as u64;
             let soft = (base * 0.88).min((hard as f64) * 0.72).max(12.0) as u64;
             return (soft, hard);
         }

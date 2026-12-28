@@ -6,12 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { START_FEN } from './constants.js';
 import { Board } from './board.js';
 
-// Run at Below-Normal OS priority so Chrome, Telegram, RingCentral, etc. always stay buttery smooth
-try {
-  os.setPriority(os.constants.priority.PRIORITY_BELOW_NORMAL);
-} catch {
-  // ignore if OS disallows changing priority
-}
+// Keep Node.js controller at NORMAL priority so Lichess network I/O and move POSTs are never starved.
+// Only the heavy multi-threaded engine child process runs at Below-Normal priority.
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -464,16 +460,20 @@ async function runBot() {
         try {
           const myClockMs = myColor === 'white' ? (state.wtime ?? 60000) : (state.btime ?? 60000);
           const myIncMs = myColor === 'white' ? (state.winc ?? 0) : (state.binc ?? 0);
-          // Skip external HTTP Syzygy lookups in UltraBullet or low-clock zero-inc games.
-          // Opening moves are handled at 0ms directly by Ketmon 4.0's embedded self-built OwnBook!
-          const skipExternalHttp = myIncMs === 0 && myClockMs <= 20000;
+          // Skip external HTTP Syzygy lookups in UltraBullet or whenever our clock is low (<= 15s, even with increment!)
+          // Opening moves are handled at 0ms directly by Ketmon's embedded self-built OwnBook.
+          const skipExternalHttp = myClockMs <= 15_000 || (myIncMs === 0 && myClockMs <= 20_000);
 
+          const postTimeoutMs = myClockMs <= 15_000 ? 1800 : 4000;
           const postMoveWithRetry = async (uci) => {
             let lastErr = null;
             let lastRes = null;
             for (let attempt = 1; attempt <= 6; attempt++) {
               try {
-                const r = await apiFetch(`/api/bot/game/${gameId}/move/${uci}`, { method: 'POST' });
+                const r = await apiFetch(`/api/bot/game/${gameId}/move/${uci}`, {
+                  method: 'POST',
+                  timeoutMs: postTimeoutMs,
+                });
                 if (r.ok || (r.status >= 400 && r.status < 500 && r.status !== 429)) return r;
                 lastRes = r;
                 lastErr = new Error(`HTTP ${r.status}`);
@@ -488,7 +488,7 @@ async function runBot() {
                 lastErr = err;
               }
               if (attempt < 6) {
-                await new Promise((res) => setTimeout(res, 350 * attempt));
+                await new Promise((res) => setTimeout(res, myClockMs <= 15_000 ? 150 * attempt : 350 * attempt));
               }
             }
             if (lastRes) return lastRes;
@@ -508,7 +508,9 @@ async function runBot() {
             }
           }
 
-          const effOverhead = skipExternalHttp ? Math.min(MOVE_OVERHEAD_MS, 60) : MOVE_OVERHEAD_MS;
+          const effOverhead = myClockMs <= 15_000
+            ? Math.min(MOVE_OVERHEAD_MS, Math.max(120, Math.floor(myClockMs * 0.12)))
+            : MOVE_OVERHEAD_MS;
           const rawW = state.wtime ?? 60000;
           const rawB = state.btime ?? 60000;
           const winc = state.winc || 0;
@@ -525,17 +527,39 @@ async function runBot() {
                 binc,
               };
 
-          const { move, info } = await engine.findBestMove(initialFen, moves, searchOpts);
+          // Hard JS-side anti-flag watchdog: if the engine ever overruns on low clock, force an immediate `stop`
+          let watchdogTimer = null;
+          if (!isUnlimited && myClockMs < 60_000) {
+            const maxSafeMs = Math.max(
+              180,
+              Math.min(Math.floor(myClockMs * 0.30) + Math.floor(myIncMs * 0.5), myClockMs - Math.max(850, effOverhead + 350))
+            );
+            watchdogTimer = setTimeout(() => {
+              console.log(`[Game ${gameId}] Watchdog stop at ${maxSafeMs}ms (clk=${(myClockMs / 1000).toFixed(1)}s)`);
+              engine.stop();
+            }, maxSafeMs);
+          }
+
+          const tSearchStart = Date.now();
+          let move, info;
+          try {
+            ({ move, info } = await engine.findBestMove(initialFen, moves, searchOpts));
+          } finally {
+            if (watchdogTimer) clearTimeout(watchdogTimer);
+          }
+          const searchMs = Date.now() - tSearchStart;
           if (!move || move === '0000') return;
 
+          const tPostStart = Date.now();
           const moveRes = await postMoveWithRetry(move);
+          const postMs = Date.now() - tPostStart;
           if (moveRes.ok) {
             const depthMatch = info.match(/depth (\d+)/);
             const scoreMatch = info.match(/score (cp -?\d+|mate -?\d+)/);
             const npsMatch = info.match(/nps (\d+)/);
             const depthLabel = depthMatch && depthMatch[1] === '0' ? 'BOOK' : `d${depthMatch ? depthMatch[1] : '?'}`;
             console.log(
-              `[Game ${gameId}] Played ${move} | ${depthLabel} | ${scoreMatch ? scoreMatch[1] : ''} | ${npsMatch ? Math.round(Number(npsMatch[1]) / 1000) + 'k nps' : ''}`
+              `[Game ${gameId}] Played ${move} | ${depthLabel} | ${scoreMatch ? scoreMatch[1] : ''} | ${npsMatch ? Math.round(Number(npsMatch[1]) / 1000) + 'k nps' : ''} | ${searchMs}ms+${postMs}ms (clk ${(myClockMs / 1000).toFixed(1)}s)`
             );
           } else {
             const errTxt = await moveRes.text();
