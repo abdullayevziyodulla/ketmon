@@ -47,6 +47,7 @@ const MAX_CONCURRENT_GAMES = GAMES_IDX !== -1 ? Math.max(1, Math.min(4, parseInt
 const BLITZ_GOAL_IDX = args.indexOf('--blitz-goal');
 const BLITZ_GOAL_RATING = BLITZ_GOAL_IDX !== -1 ? parseInt(args[BLITZ_GOAL_IDX + 1], 10) || 0 : 0;
 const CASUAL_MODE = args.includes('--casual');
+const AUTO_REMATCH = !args.includes('--no-rematch');
 
 const MOVE_OVERHEAD_MS = Math.max(
   60,
@@ -425,6 +426,15 @@ async function runBot() {
     console.log(`\n[Game ${gameId}] Joined (${activeGames.size}/${MAX_CONCURRENT_GAMES} active) -> https://lichess.org/${gameId}`);
     const ac = new AbortController();
     let opponentIsBot = false;
+    let opponentUsername = null;
+    let opponentId = null;
+    let gameSpeed = null;
+    let gameRated = !CASUAL_MODE;
+    let clockLimitSec = 0;
+    let clockIncSec = 0;
+    let preGameRating = 0;
+    let finalStatus = null;
+    let finalWinner = null;
 
     try {
       const res = await apiFetch(`/api/bot/game/stream/${gameId}`, { signal: ac.signal, stream: true });
@@ -440,6 +450,8 @@ async function runBot() {
       const handlePosition = async (state) => {
         if (!state || state.status !== 'started') {
           if (state && state.status && state.status !== 'created') {
+            finalStatus = state.status;
+            finalWinner = state.winner || null;
             console.log(`[Game ${gameId}] Finished — status: ${state.status}${state.winner ? ` (winner: ${state.winner})` : ''}`);
           }
           return;
@@ -578,7 +590,15 @@ async function runBot() {
             myColor = whiteId === myId ? 'white' : 'black';
             initialFen = ev.initialFen && ev.initialFen !== 'startpos' ? ev.initialFen : START_FEN;
             const opp = myColor === 'white' ? ev.black : ev.white;
+            const me = myColor === 'white' ? ev.white : ev.black;
             opponentIsBot = opp?.title === 'BOT';
+            opponentUsername = opp?.name || opp?.id || null;
+            opponentId = (opp?.id || opp?.name || '').toLowerCase() || null;
+            gameSpeed = ev.speed || null;
+            gameRated = Boolean(ev.rated);
+            clockLimitSec = Math.round((ev.clock?.initial || 0) / 1000);
+            clockIncSec = Math.round((ev.clock?.increment || 0) / 1000);
+            preGameRating = me?.rating || (gameSpeed ? account?.perfs?.[gameSpeed]?.rating || 0 : 0);
             console.log(
               `[Game ${gameId}] Playing ${myColor.toUpperCase()} vs ${opp?.name || 'Anonymous'} (${opp?.rating || '?'}) | ${ev.speed || ''} ${ev.rated ? 'rated' : 'casual'}`
             );
@@ -607,6 +627,39 @@ async function runBot() {
       } catch {
         // ignore transient refresh failure
       }
+
+      const postGameRating = gameSpeed ? account?.perfs?.[gameSpeed]?.rating || 0 : 0;
+      const ratingDiff = preGameRating > 0 && postGameRating > 0 ? postGameRating - preGameRating : 0;
+      const won = Boolean(finalWinner && finalWinner === myColor);
+      const drew = ['draw', 'stalemate', 'fiftyMoves', 'repetition', 'insufficientMaterial'].includes(finalStatus || '');
+      const gainedEloOnDraw = drew && ratingDiff > 0;
+
+      if (
+        AUTO_REMATCH &&
+        requestRematch &&
+        (won || gainedEloOnDraw) &&
+        opponentUsername &&
+        opponentId &&
+        !permanentSkip.has(opponentId) &&
+        gameSpeed &&
+        ALLOWED_SPEEDS.has(gameSpeed) &&
+        clockLimitSec > 0
+      ) {
+        const reason = won
+          ? `won${ratingDiff ? ` (${ratingDiff > 0 ? '+' : ''}${ratingDiff} Elo)` : ''}`
+          : `drew and gained +${ratingDiff} Elo`;
+        setTimeout(() => {
+          requestRematch({
+            username: opponentUsername,
+            id: opponentId,
+            limitSec: clockLimitSec,
+            incSec: clockIncSec,
+            rated: gameRated,
+            reason,
+          });
+        }, 5000);
+      }
+
       if (tryMatchmake && activeGames.size < MAX_CONCURRENT_GAMES) {
         setTimeout(tryMatchmake, 360_000);
       }
@@ -621,6 +674,7 @@ async function runBot() {
 
   let tryMatchmake = null;
   let onBotGameFinished = null;
+  let requestRematch = null;
 
   // Optional auto-matchmaking loop (--matchmake/--blitz, --bullet/--bullet0/--bullet-all, --rapid; combinable)
   if (CMD_MATCHMAKE) {
@@ -697,6 +751,61 @@ async function runBot() {
       recentBotGames.push(now);
       while (recentBotGames.length > 0 && now - recentBotGames[0] > 86_400_000) {
         recentBotGames.shift();
+      }
+    };
+
+    requestRematch = async ({ username, id, limitSec, incSec, rated, reason }) => {
+      if (matchmakingInFlight || activeGames.size >= MAX_CONCURRENT_GAMES || pendingOutgoingChallenge) return;
+      const nowCheck = Date.now();
+      while (recentBotGames.length > 0 && nowCheck - recentBotGames[0] > 86_400_000) {
+        recentBotGames.shift();
+      }
+      if (recentBotGames.length >= MAX_OUTGOING_BOT_GAMES_24H) return;
+      if (nowCheck < rateLimitUntil) return;
+      if (permanentSkip.has(id)) return;
+      matchmakingInFlight = true;
+      pendingOutgoingChallenge = true;
+      try {
+        console.log(`[Rematch] Requesting rematch vs ${username} (${limitSec / 60}+${incSec} ${rated ? 'rated' : 'casual'}) — ${reason}`);
+        lastChallengeSentAt = Date.now();
+        let chRes = null;
+        try {
+          chRes = await sendChallenge(username, rated, limitSec, incSec, account.username || '');
+        } catch (sendErr) {
+          pendingOutgoingChallenge = false;
+          throw sendErr;
+        }
+        if (!chRes) {
+          pendingOutgoingChallenge = false;
+        } else if (chRes.kind === 'SELF_DAILY_LIMIT') {
+          pendingOutgoingChallenge = false;
+          rateLimitUntil = Math.max(rateLimitUntil, chRes.untilMs);
+          const mins = Math.max(1, Math.round((rateLimitUntil - Date.now()) / 60000));
+          console.log(`[Rematch] Hit Lichess 100 bot-games/24h cap — pausing for ${mins} min`);
+        } else if (chRes.kind === 'OPPONENT_DAILY_LIMIT') {
+          pendingOutgoingChallenge = false;
+          recentlyChallenged.set(id, chRes.untilMs);
+          console.log(`[Rematch] ${username} hit their 100-game daily cap — skipping`);
+        } else if (chRes.kind === 'RATE_LIMITED') {
+          pendingOutgoingChallenge = false;
+          consecutive429s++;
+          const backoffSec = Math.max(chRes.waitSec || 900, consecutive429s === 1 ? 900 : 1800);
+          rateLimitUntil = Date.now() + backoffSec * 1000;
+          console.log(`[Rematch] Lichess 429 rate limit (#${consecutive429s}) — pausing for ${Math.round(backoffSec / 60)} min`);
+        } else {
+          const chId = chRes.id;
+          consecutive429s = 0;
+          setTimeout(async () => {
+            if (pendingOutgoingChallenge && activeGames.size < MAX_CONCURRENT_GAMES) {
+              await cancelChallenge(chId);
+              pendingOutgoingChallenge = false;
+            }
+          }, 20000);
+        }
+      } catch (err) {
+        console.error('[Rematch] Error:', err.message);
+      } finally {
+        matchmakingInFlight = false;
       }
     };
 
