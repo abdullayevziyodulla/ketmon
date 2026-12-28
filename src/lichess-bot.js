@@ -432,6 +432,7 @@ async function runBot() {
     console.log(`\n[Game ${gameId}] Joined (${activeGames.size}/${MAX_CONCURRENT_GAMES} active) -> https://lichess.org/${gameId}`);
     const ac = new AbortController();
     let opponentIsBot = false;
+    let myColor = null; // 'white' | 'black'
     let opponentUsername = null;
     let opponentId = null;
     let gameSpeed = null;
@@ -449,7 +450,6 @@ async function runBot() {
         return;
       }
 
-      let myColor = null; // 'white' | 'black'
       let initialFen = START_FEN;
       let busyThinking = false;
 
