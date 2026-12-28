@@ -395,6 +395,12 @@ async function runBot() {
   const activeEngines = new Set();
   const recentlyChallenged = new Map(); // botId -> timestamp
   const BLOCKED_BOTS = new Set(['aggressivestockfish', 'weiawaga', 'simple-bot']);
+  const BLOCKED_BY_SPEED = {
+    bullet: new Set(['rookrusty']),
+    ultraBullet: new Set(['rookrusty']),
+  };
+  const isBlockedForSpeed = (id, speed) =>
+    BLOCKED_BOTS.has(id) || Boolean(speed && BLOCKED_BY_SPEED[speed]?.has(id));
   const permanentSkip = new Set(BLOCKED_BOTS); // blocked bots + bots that declined with nobot / casual
   let pendingOutgoingChallenge = false;
 
@@ -642,6 +648,7 @@ async function runBot() {
         opponentId &&
         !permanentSkip.has(opponentId) &&
         gameSpeed &&
+        !isBlockedForSpeed(opponentId, gameSpeed) &&
         ALLOWED_SPEEDS.has(gameSpeed) &&
         clockLimitSec > 0
       ) {
@@ -846,7 +853,7 @@ async function runBot() {
           const maxRating = Math.max(MAX_OUTGOING_BOT_RATING, minRating + 120);
           const found = bots.filter((b) => {
             const id = b.id?.toLowerCase();
-            if (!id || id === myId || permanentSkip.has(id)) return false;
+            if (!id || id === myId || permanentSkip.has(id) || isBlockedForSpeed(id, candidateClock.perf)) return false;
             if (now < (recentlyChallenged.get(id) || 0)) return false;
             const p = b.perfs?.[candidateClock.perf];
             const r = p?.rating || 0;
@@ -950,7 +957,7 @@ async function runBot() {
             const isBotChallenger = c.challenger?.title === 'BOT';
             const challengerRating = c.challenger?.rating || 0;
             const dynamicFloor = getMinRatingForPerf(c.speed);
-            if (BLOCKED_BOTS.has(challengerId)) declineReason = 'generic';
+            if (isBlockedForSpeed(challengerId, c.speed)) declineReason = 'generic';
             else if (c.variant?.key !== 'standard') declineReason = 'standard';
             else if (!ALLOWED_SPEEDS.has(c.speed)) declineReason = 'timeControl';
             else if (c.rated && challengerRating < dynamicFloor) declineReason = 'tooWeak';
